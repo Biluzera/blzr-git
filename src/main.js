@@ -846,7 +846,8 @@ async function showDiff() {
   if (!it) return;
   const seq = ++diffSeq;
   const paths = it.orig ? [it.orig, it.path] : [it.path];
-  if (IMG.test(it.path) && it.area !== "conflict") {
+  if (it.area === "conflict") return showConflict(it, pane, bar, () => seq === diffSeq);
+  if (IMG.test(it.path)) {
     // stage: HEAD → index; fora do stage: index → arquivo no disco
     const staged = it.area === "staged", old = it.orig || it.path;
     const before = it.untracked || it.code === "A" ? null : staged ? `HEAD:${old}` : `:${old}`;
@@ -888,6 +889,66 @@ async function showDiff() {
     const op = e.target.dataset.op;
     if (op === "clear") { S.lineSel.clear(); pane.querySelectorAll(".sel").forEach((x) => x.classList.remove("sel")); drawBar(); }
     else if (op) applyLines(new Set(S.lineSel), op);
+  };
+}
+
+// ---------- conflito: escolher bloco a bloco ----------
+const conflictChoices = {}; // caminho → escolhas já feitas (sobrevivem ao refresh do watcher)
+async function showConflict(it, pane, bar, current) {
+  const abs = S.repo + "\\" + norm(it.path);
+  const buf = await invoke("read_file", { path: abs }).catch(() => null);
+  if (!current()) return;
+  // fatal: arquivo fora de UTF-8 (ex.: Latin-1) não é regravado, senão os acentos se perdem; ignoreBOM mantém o BOM
+  let text = null, notUtf8 = false;
+  if (buf) try { text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(buf); } catch { notUtf8 = true; }
+  const ours = () => run("Usando a minha versão", async () => { await git(["checkout", "--ours", "--", it.path]); await git(["add", "--", it.path]); });
+  const theirs = () => run("Usando a versão deles", async () => { await git(["checkout", "--theirs", "--", it.path]); await git(["add", "--", it.path]); });
+  bar.innerHTML = `<span class="path mono">${pathHtml(it.path)}</span><span class="spacer"></span>
+    <button class="sm" data-c="ours">Usar a minha inteira</button><button class="sm" data-c="theirs">Usar a deles inteira</button><button class="sm" data-c="code">VS Code</button>`;
+  bar.onclick = (e) => {
+    const c = e.target.dataset.c;
+    if (c === "ours") ours();
+    if (c === "theirs") theirs();
+    if (c === "code") invoke("open_in", { app: "code", path: abs }).catch(toast);
+  };
+  if (text == null || text.includes("\0")) return (pane.innerHTML = `<div class="note">${notUtf8 ? "O arquivo não está em UTF-8: resolva no VS Code ou escolha" : text == null ? "Arquivo excluído de um dos lados. Escolha" : "Arquivo binário. Escolha"} a versão inteira nos botões acima.</div>`);
+  const parts = parseConflicts(text), conflicts = parts.filter((x) => !x.text);
+  if (!conflicts.length) {
+    pane.innerHTML = `<div class="note">Nenhum marcador de conflito no arquivo. <button class="primary" id="cfDone">Marcar como resolvido</button></div>`;
+    $("#cfDone").onclick = () => fileAction([it], "resolve");
+    return;
+  }
+  const ch = (conflictChoices[it.path] ||= []);
+  const lang = langOf(it.path);
+  const code = (lines, cls) => lines.map((l) => `<div class="ln ${cls}"><span class="t">${highlight(l.replace(/\r$/, ""), lang) || " "}</span></div>`).join("") || `<div class="note">(vazio)</div>`;
+  const ctx = (lines) => {
+    const show = lines.length > 8 ? [...lines.slice(0, 3), null, ...lines.slice(-3)] : lines;
+    return show.map((l) => (l == null ? `<div class="ln meta"><span class="t">⋯ ${lines.length - 6} linhas iguais</span></div>` : `<div class="ln ctx"><span class="t">${highlight(l.replace(/\r$/, ""), lang) || " "}</span></div>`)).join("");
+  };
+  const draw = () => {
+    let k = 0;
+    const done = ch.filter(Boolean).length;
+    pane.innerHTML = `<div class="cfbar"><b>${done} de ${conflicts.length}</b> conflito(s) escolhido(s)<span class="spacer"></span>
+      <button class="primary" id="cfSave" ${done < conflicts.length ? "disabled" : ""}>Salvar e marcar como resolvido</button></div>` + parts.map((p) => {
+      if (p.text) return ctx(p.text);
+      const i = k++, c = ch[i];
+      const opt = (v, l) => `<button class="sm ${c === v ? "primary" : ""}" data-i="${i}" data-v="${v}">${l}</button>`;
+      return `<div class="cf ${c ? "chosen" : ""}"><div class="cfh">Conflito ${i + 1}/${conflicts.length}<span class="spacer"></span>${opt("ours", "Minha")}${opt("theirs", "Deles")}${opt("both", "As duas")}${opt("both-rev", "As duas (deles antes)")}</div>
+        <div class="cfcols"><div class="cfc ${c === "ours" || c?.startsWith("both") ? "pick" : c ? "drop" : ""}"><div class="cfl">Sua versão · ${esc(p.oursLabel || "HEAD")}</div>${code(p.ours, "del")}</div>
+        <div class="cfc ${c === "theirs" || c?.startsWith("both") ? "pick" : c ? "drop" : ""}"><div class="cfl">Deles · ${esc(p.theirsLabel || "")}</div>${code(p.theirs, "add")}</div></div></div>`;
+    }).join("");
+  };
+  draw();
+  pane.onclick = async (e) => {
+    const b = e.target.closest("[data-v]");
+    if (b) { ch[+b.dataset.i] = b.dataset.v; const top = pane.scrollTop; draw(); pane.scrollTop = top; return; }
+    if (e.target.id === "cfSave") {
+      const ok = await run("Salvando resolução", async () => {
+        await invoke("write_file", { path: abs, content: resolveConflicts(parts, ch) });
+        await git(["add", "--", it.path]);
+      });
+      if (ok) delete conflictChoices[it.path];
+    }
   };
 }
 

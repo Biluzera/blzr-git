@@ -88,11 +88,23 @@ async fn read_file(path: String) -> Result<tauri::ipc::Response, String> {
         .map_err(|e| e.to_string())?
 }
 
+/// Grava texto num arquivo (conflito resolvido no app, roteiro do rebase interativo).
+#[tauri::command]
+async fn write_file(path: String, content: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || std::fs::write(&path, content).map_err(|e| e.to_string()))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 /// GitHub CLI com o login que já existe no PC (lista de repositórios para clonar).
 #[tauri::command]
-async fn gh(args: Vec<String>) -> Result<GitOut, String> {
+async fn gh(args: Vec<String>, cwd: Option<String>) -> Result<GitOut, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let out = cmd("gh")
+        let mut c = cmd("gh");
+        if let Some(d) = &cwd {
+            c.current_dir(d); // gh pr checkout roda git na pasta do repositório
+        }
+        let out = c
             .args(&args)
             .env("GH_PROMPT_DISABLED", "1")
             .env("NO_COLOR", "1")
@@ -277,6 +289,7 @@ pub fn run() {
             gh,
             blob,
             read_file,
+            write_file,
             repo_state,
             watch,
             open_in,

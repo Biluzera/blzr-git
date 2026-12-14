@@ -69,14 +69,15 @@ function toast(msg, err = false) {
   setTimeout(() => el.remove(), err ? 12000 : 4000);
 }
 
-function dialog({ title, text = "", fields = [], buttons = [{ id: "ok", label: "OK" }], danger = false }) {
+// html: conteúdo já escapado por quem chama
+function dialog({ title, text = "", html = "", fields = [], buttons = [{ id: "ok", label: "OK" }], danger = false, noCancel = false }) {
   return new Promise((resolve) => {
     const m = $("#modal");
-    m.innerHTML = `<form class="dlg"><h3>${esc(title)}</h3>${text ? `<p>${esc(text)}</p>` : ""}
+    m.innerHTML = `<form class="dlg ${html ? "wide" : ""}"><h3>${esc(title)}</h3>${text ? `<p>${esc(text)}</p>` : ""}${html ? `<div class="rep">${html}</div>` : ""}
       ${fields.map((f) => f.type === "check"
         ? `<label class="chk"><input type="checkbox" name="${f.name}" ${f.value ? "checked" : ""}> ${esc(f.label)}</label>`
         : `<label>${esc(f.label)}<input name="${f.name}" value="${esc(f.value)}" placeholder="${esc(f.ph)}" spellcheck="false"></label>`).join("")}
-      <div class="btns"><button type="button" data-b="">Cancelar</button>
+      <div class="btns">${noCancel ? "" : `<button type="button" data-b="">Cancelar</button>`}
       ${buttons.map((b, i) => `<button type="${i === buttons.length - 1 ? "submit" : "button"}" data-b="${b.id}" class="${i === buttons.length - 1 ? (danger ? "danger" : "primary") : ""}">${esc(b.label)}</button>`).join("")}</div></form>`;
     m.hidden = false;
     const form = $("form", m);
@@ -908,20 +909,67 @@ async function webUrl() {
 }
 async function openPR(branch = S.st.head) { const u = await webUrl(); if (u) T.opener.openUrl(`${u}/compare/${encodeURIComponent(branch)}?expand=1`); }
 
+// operação de rede com o botão em estado "carregando" até terminar
+async function netRun(act, label, fn) {
+  const btn = $(`#top [data-act="${act}"]`);
+  const text = btn.textContent;
+  btn.classList.add("loading"); btn.disabled = true; btn.textContent = label + "…";
+  try { return await run(label, fn); }
+  finally { btn.classList.remove("loading"); btn.disabled = false; if (btn.textContent === label + "…") btn.textContent = text; renderTop(); }
+}
+
+const commitListHtml = (list, max = 30) => `<div class="clist">${list.slice(0, max).map((c) => `<div><span class="mono dim">${c.sha.slice(0, 7)}</span> <span class="grow">${esc(c.subject)}</span> <span class="when">${esc(c.author || "")} · ${ago(c.at)}</span></div>`).join("")}${list.length > max ? `<div class="dim">… e mais ${list.length - max}</div>` : ""}</div>`;
+const report = (title, html) => dialog({ title, html, buttons: [{ id: "ok", label: "OK" }], noCancel: true });
+
+// linhas de ref do stderr do fetch: " * [new branch] x -> origin/x", "   a..b  main -> origin/main"
+function parseFetch(stderr) {
+  const kinds = { "[new branch]": "nova branch", "[new tag]": "nova tag", "[deleted]": "removida", "[tag update]": "tag atualizada", "[new ref]": "nova ref" };
+  return stderr.split("\n").map((l) => l.match(/^\s*[*+\-t!=]?\s*(\[[^\]]+\]|[0-9a-f]+\.{2,3}[0-9a-f]+)\s+(\S+)\s+->\s+(\S+)(.*)$/)).filter(Boolean)
+    .map((m) => ({ kind: kinds[m[1]] || (m[4].includes("forced") ? "forçada" : "atualizada"), ref: m[3] === "(none)" ? m[2] : m[3] }));
+}
+
+async function doFetch() {
+  let res;
+  if (!(await netRun("fetch", "Buscando", async () => (res = await git(["fetch", "--all", "--prune", "--tags"], { full: true }))))) return;
+  const refs = parseFetch(res.stderr);
+  const st = S.st;
+  const incoming = st.upstream ? await commitsIn("HEAD..@{u}") : [];
+  const head = st.upstream
+    ? incoming.length
+      ? `<p class="big">↓ <b>${incoming.length}</b> commit(s) novo(s) em <b>${esc(st.upstream)}</b> que você ainda não tem. Use <b>Pull</b> para trazer.</p>${commitListHtml(incoming)}`
+      : `<p class="big ok">✓ <b>${esc(st.head)}</b> está atualizada com <b>${esc(st.upstream)}</b>.</p>`
+    : `<p class="big">A branch <b>${esc(st.head)}</b> ainda não foi publicada (sem upstream).</p>`;
+  const out = S.pending.length ? `<p>↑ ${S.pending.length} commit(s) seu(s) ainda não enviado(s).</p>` : "";
+  const refHtml = refs.length ? `<h4>Mudanças no remoto</h4><div class="clist">${refs.map((r) => `<div><span class="ref">${esc(r.kind)}</span> <span class="mono">${esc(r.ref)}</span></div>`).join("")}</div>` : `<p class="dim">Nenhuma branch ou tag mudou no remoto.</p>`;
+  report("Fetch concluído", head + out + refHtml);
+}
+
+async function doPull(rebase = false) {
+  const before = S.st.oid;
+  if (!(await netRun("pull", "Puxando", () => git(["pull", rebase ? "--rebase" : "--no-rebase"])))) return;
+  const got = before && before !== "(initial)" ? await commitsIn(`${before}..HEAD`) : [];
+  report("Pull concluído", got.length ? `<p class="big">↓ Recebido(s) <b>${got.length}</b> commit(s) em <b>${esc(S.st.head)}</b>.</p>${commitListHtml(got)}` : `<p class="big ok">✓ Já estava atualizada. Nada novo para trazer.</p>`);
+}
+
 async function doPush(force = false) {
   const st = S.st;
   if (st.head === "(detached)") return toast("HEAD destacado: crie uma branch antes do push", true);
   if (force && !(await confirmBox("Push forçado?", `git push --force-with-lease (${st.head})\nSobrescreve o remoto se ninguém mais tiver enviado commits.`, "Forçar push"))) return;
   const remote = S.remotes.includes("origin") ? "origin" : S.remotes[0];
-  return run(force ? "Push forçado" : "Push", () => git(st.upstream ? ["push", ...(force ? ["--force-with-lease"] : [])] : ["push", "-u", remote, st.head]));
+  if (!remote) return toast("Este repositório não tem remote. Adicione em ⋯ › Remotes.", true);
+  const sent = S.pending.slice();
+  if (!sent.length && st.upstream && !force) return report("Nada para enviar", `<p class="big ok">✓ <b>${esc(st.head)}</b> já está igual a <b>${esc(st.upstream)}</b>.</p>`);
+  const ok = await netRun("push", force ? "Forçando push" : "Enviando", () => git(st.upstream ? ["push", ...(force ? ["--force-with-lease"] : [])] : ["push", "-u", remote, st.head]));
+  if (ok) report("Push concluído", `<p class="big ok">↑ Enviado(s) <b>${sent.length}</b> commit(s) para <b>${esc(S.st.upstream || remote + "/" + st.head)}</b>.</p>${commitListHtml(sent)}`);
+  return ok;
 }
 
 $("#top").onclick = async (e) => {
   const a = e.target.closest("[data-act]")?.dataset.act;
   if (!S.repo || !a) return;
   S.remotes = (await git(["remote"])).split("\n").filter(Boolean);
-  if (a === "fetch") run("Fetch", () => git(["fetch", "--all", "--prune", "--tags"]));
-  if (a === "pull") run("Pull", () => git(["pull", "--no-rebase"]));
+  if (a === "fetch") doFetch();
+  if (a === "pull") doPull();
   if (a === "push") doPush();
   if (a === "more") moreMenu(e);
 };
@@ -935,7 +983,7 @@ function moreMenu(e) {
     { label: "Abrir no GitHub", fn: async () => { const u = await webUrl(); if (u) T.opener.openUrl(u + "/tree/" + encodeURIComponent(S.st.head)); } },
     { label: "Criar Pull Request", fn: () => openPR() },
     "-",
-    { label: "Pull com rebase", fn: () => run("Pull --rebase", () => git(["pull", "--rebase"])) },
+    { label: "Pull com rebase", fn: () => doPull(true) },
     { label: "Push forçado (with lease)…", fn: () => doPush(true) },
     { label: "Desfazer último commit (mantém alterações)", fn: async () => { if (await confirmBox("Desfazer último commit?", "git reset --soft HEAD~1 — as alterações voltam para o stage.", "Desfazer", false)) run("Desfazendo commit", () => git(["reset", "--soft", "HEAD~1"])); } },
     "-",

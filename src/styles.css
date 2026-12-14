@@ -146,6 +146,19 @@ main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 .dlg label { display: flex; flex-direction: column; gap: 4px; color: var(--dim); }
 .dlg label.chk { flex-direction: row; align-items: center; gap: 8px; color: var(--fg); }
 .dlg .btns { display: flex; justify-content: flex-end; gap: 8px; margin-top: 6px; }
+.dlg.wide { width: 640px; }
+.rep { display: flex; flex-direction: column; gap: 8px; user-select: text; }
+.rep p { margin: 0; color: var(--fg); }
+.rep .big { font-size: 14px; }
+.rep .ok { color: var(--ok); }
+.rep h4 { margin: 6px 0 0; font-size: 12px; color: var(--dim); text-transform: uppercase; letter-spacing: .6px; }
+.clist { max-height: 300px; overflow: auto; border: 1px solid var(--line); border-radius: 6px; }
+.clist > div { display: flex; gap: 8px; align-items: center; padding: 5px 10px; border-bottom: 1px solid #20242c; }
+.clist > div:last-child { border-bottom: 0; }
+.clist .grow { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+button.loading { position: relative; padding-left: 28px; opacity: 1 !important; color: var(--acc); }
+button.loading::before { content: ""; position: absolute; left: 9px; top: 50%; width: 12px; height: 12px; margin-top: -6px; border: 2px solid var(--acc); border-right-color: transparent; border-radius: 50%; animation: spin .7s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
 #menu { position: fixed; z-index: 20; min-width: 200px; background: var(--bg3); border: 1px solid var(--line); border-radius: 8px; padding: 4px; box-shadow: 0 8px 24px #0008; }
 #menu .mi { padding: 6px 12px; border-radius: 5px; cursor: pointer; }
 #menu .mi:hover { background: var(--sel); }

@@ -1229,8 +1229,22 @@ async function showImages(el, before, after, path, current) {
     const u = URL.createObjectURL(blob); blobUrls.push(u);
     return `<figure class="imgc ${cls}"><figcaption>${label} · ${kb(blob.size)} · <span class="dim dims">…</span></figcaption><div class="chk"><img src="${u}" alt=""></div></figure>`;
   };
-  el.innerHTML = `<div class="imgcmp">${a && b ? card(a, "old", "Antes") + card(b, "new", "Depois") : a ? card(a, "old", "Removida") : b ? card(b, "new", "Adicionada") : `<div class="note">Não foi possível ler a imagem.</div>`}</div>`;
-  el.querySelectorAll("img").forEach((img) => (img.onload = () => (img.closest("figure").querySelector(".dims").textContent = `${img.naturalWidth}×${img.naturalHeight}`)));
+  const both = a && b, mode = both ? localStorage.imgMode || "side" : "side";
+  const modes = both ? `<div class="imgmodes">${Object.entries({ side: "Lado a lado", swipe: "Deslizar", onion: "Sobrepor" }).map(([k, l]) => `<button class="sm tog ${mode === k ? "on" : ""}" data-im="${k}">${l}</button>`).join("")}</div>` : "";
+  let body;
+  if (mode === "side" || !both) body = `<div class="imgcmp">${both ? card(a, "old", "Antes") + card(b, "new", "Depois") : a ? card(a, "old", "Removida") : b ? card(b, "new", "Adicionada") : `<div class="note">Não foi possível ler a imagem.</div>`}</div>`;
+  else {
+    // as duas imagens empilhadas: "Deslizar" corta a nova na posição do controle; "Sobrepor" muda a transparência dela
+    const ua = URL.createObjectURL(a), ub = URL.createObjectURL(b); blobUrls.push(ua, ub);
+    body = `<div class="imgcmp col1"><div class="imgcap"><span class="bad">Antes · ${kb(a.size)}</span><span class="spacer"></span><span class="ok">Depois · ${kb(b.size)}</span></div>
+      <div class="chk"><div class="imgstack ${mode}" style="--v:50%;--o:.5"><img src="${ua}" alt=""><img class="top" src="${ub}" alt=""></div></div>
+      <input type="range" class="imgslider" min="0" max="100" value="50" title="${mode === "swipe" ? "Arraste para revelar a nova" : "Transparência da nova"}"></div>`;
+  }
+  el.innerHTML = modes + body;
+  el.querySelectorAll("figure img").forEach((img) => (img.onload = () => (img.closest("figure").querySelector(".dims").textContent = `${img.naturalWidth}×${img.naturalHeight}`)));
+  const st = $(".imgstack", el), sl = $(".imgslider", el);
+  if (sl) sl.oninput = () => { st.style.setProperty("--v", sl.value + "%"); st.style.setProperty("--o", sl.value / 100); };
+  el.onclick = (e) => { const m = e.target.dataset.im; if (m) { localStorage.imgMode = m; showImages(el, before, after, path, current); } };
 }
 
 // ---------- autor: foto do GitHub ----------

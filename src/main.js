@@ -1159,14 +1159,33 @@ function moreMenu(e) {
     { label: "Desfazer último commit (mantém alterações)", fn: async () => { if (await confirmBox("Desfazer último commit?", "git reset --soft HEAD~1 — as alterações voltam para o stage.", "Desfazer", false)) run("Desfazendo commit", () => git(["reset", "--soft", "HEAD~1"])); } },
     "-",
     { label: "Remotes…", fn: () => remotesDialog() },
-    { label: "Otimizar repositório (fsmonitor, commit-graph)", fn: () => run("Otimizando", async () => {
-      await git(["config", "core.fsmonitor", "true"]);
-      await git(["config", "core.untrackedCache", "true"]);
-      await git(["commit-graph", "write", "--reachable", "--changed-paths"]);
-    }) },
+    { label: "Otimizar repositório (fsmonitor, commit-graph)", fn: optimizeRepo },
     "-",
     { label: "Verificar atualização do BLZR Git", fn: () => checkUpdate(true) },
   ]);
+}
+
+async function optimizeRepo() {
+  const timeStatus = async () => { const t = performance.now(); await git(["status", "--porcelain=v2", "-z", "--untracked-files=all"]); return Math.round(performance.now() - t); };
+  const already = (await git(["config", "--get", "core.fsmonitor"], { ok: [0, 1] })).trim() === "true";
+  let before, after;
+  const ok = await run("Otimizando", async () => {
+    before = await timeStatus();
+    await git(["config", "core.fsmonitor", "true"]);
+    await git(["config", "core.untrackedCache", "true"]);
+    await git(["commit-graph", "write", "--reachable", "--changed-paths"]);
+    await timeStatus(); // a 1ª leitura depois de ligar o fsmonitor sobe o daemon e monta o cache
+    after = await timeStatus();
+  });
+  if (!ok) return;
+  report("Repositório otimizado", `${already ? `<p class="dim">Este repositório já estava otimizado; o commit-graph foi regravado com os commits novos.</p>` : ""}
+    <div class="clist">
+      <div><span class="ref">core.fsmonitor</span><span class="grow">o Windows avisa o git quais arquivos mudaram, sem varrer a pasta toda</span></div>
+      <div><span class="ref">core.untrackedCache</span><span class="grow">lembra as pastas sem arquivos novos entre um status e outro</span></div>
+      <div><span class="ref">commit-graph</span><span class="grow">histórico, grafo e contadores ↑↓ mais rápidos</span></div>
+    </div>
+    <p class="big">Status: <b>${before} ms</b> → <b class="ok">${after} ms</b></p>
+    <p class="dim">Vale só para este repositório. O app não muda mais nada sozinho.</p>`);
 }
 
 async function remotesDialog() {

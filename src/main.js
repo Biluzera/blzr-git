@@ -78,15 +78,27 @@ async function run(label, fn) {
   }
 }
 
+// operação que move o HEAD (reset, merge, rebase, pull…): no fim oferece "Desfazer", que volta o HEAD com reset --keep
+// (--keep recusa se isso apagaria alterações não commitadas)
+async function runUndo(label, fn) {
+  const head = async () => (await git(["rev-parse", "HEAD"]).catch(() => "")).trim();
+  const before = await head();
+  const ok = await run(label, fn);
+  if (ok && before && (await head()) !== before) toast(`${label}: feito.`, false, { label: "Desfazer", fn: () => run("Desfazendo " + label.toLowerCase(), () => git(["reset", "--keep", before])) });
+  return ok;
+}
+
 // ---------- UI helpers ----------
 function setStatus(t, spin = false) { const s = $("#status"); s.textContent = t; s.classList.toggle("busy", spin && busy > 0); }
-function toast(msg, err = false) {
+// action: { label, fn } vira um botão no aviso (ex.: Desfazer)
+function toast(msg, err = false, action = null) {
   const el = document.createElement("div");
   el.className = "toast" + (err ? " err" : "");
   el.textContent = msg;
+  if (action) { const b = document.createElement("button"); b.className = "sm"; b.textContent = action.label; b.onclick = (e) => { e.stopPropagation(); el.remove(); action.fn(); }; el.append(" ", b); }
   el.onclick = () => el.remove();
   $("#toasts").append(el);
-  setTimeout(() => el.remove(), err ? 12000 : 4000);
+  setTimeout(() => el.remove(), err ? 12000 : action ? 12000 : 4000);
 }
 
 // html: conteúdo já escapado por quem chama
@@ -788,7 +800,7 @@ async function commit(push) {
     if (!(await confirmBox("Nada em stage", "Fazer stage de todas as alterações e commitar?", "Stage tudo e commitar", false))) return;
     if (!(await run("Stage tudo", () => git(["add", "-A"])))) return;
   }
-  const ok = await run(amend ? "Amend" : "Commit", () => git(["commit", ...(amend ? ["--amend"] : []), "-F", "-"], { stdin: sum + (desc ? "\n\n" + desc : "") + "\n" }));
+  const ok = await (amend ? runUndo : run)(amend ? "Amend" : "Commit", () => git(["commit", ...(amend ? ["--amend"] : []), "-F", "-"], { stdin: sum + (desc ? "\n\n" + desc : "") + "\n" }));
   if (!ok) return;
   $("#cSum").value = ""; $("#cDesc").value = ""; $("#cAmend").checked = false; localStorage["msg:" + S.repo] = "";
   if (push) await doPush(amend);
@@ -1226,8 +1238,8 @@ function commitMenu(e, c) {
     { label: "Criar tag aqui…", fn: () => createTag(c.sha) },
     { label: "Checkout (detached)", fn: () => checkout(c.sha, ["--detach"]) },
     "-",
-    { label: "Cherry-pick na branch atual", fn: () => run("Cherry-pick", () => git(["cherry-pick", c.sha])) },
-    { label: "Reverter este commit", fn: () => run("Revert", () => git(["revert", "--no-edit", c.sha])) },
+    { label: "Cherry-pick na branch atual", fn: () => runUndo("Cherry-pick", () => git(["cherry-pick", c.sha])) },
+    { label: "Reverter este commit", fn: () => runUndo("Revert", () => git(["revert", "--no-edit", c.sha])) },
     "-",
     { label: "Reset soft até aqui (mantém tudo em stage)", fn: () => reset("soft", c) },
     { label: "Reset mixed até aqui (mantém alterações)", fn: () => reset("mixed", c) },
@@ -1244,12 +1256,12 @@ async function undoCommit(c) {
     ? `"${c.subject}" é desfeito. As alterações dele voltam para o stage, nada se perde.`
     : `Para desfazer "${c.subject}", os ${n} commits não enviados a partir dele são desfeitos juntos. As alterações de todos voltam para o stage, nada se perde.`;
   if (!(await confirmBox("Desfazer commit?", text, "Desfazer", false))) return;
-  run("Desfazendo commit", () => git(["reset", "--soft", c.sha + "~1"]));
+  runUndo("Desfazendo commit", () => git(["reset", "--soft", c.sha + "~1"]));
 }
 
 async function reset(mode, c) {
   if (mode !== "soft" && !(await confirmBox(`Reset ${mode}?`, `A branch ${S.st.head} vai apontar para ${c.sha.slice(0, 8)} "${c.subject}".${mode === "hard" ? "\nAlterações não commitadas serão PERDIDAS." : ""}`, "Reset"))) return;
-  run("Reset " + mode, () => git(["reset", "--" + mode, c.sha]));
+  runUndo("Reset " + mode, () => git(["reset", "--" + mode, c.sha]));
 }
 
 // ---------- Branches & Tags ----------
@@ -1306,8 +1318,9 @@ function branchMenu(e, r) {
   const cur = S.st.head;
   const items = [{ label: r.kind === "local" ? "Checkout" : r.kind === "remote" ? "Checkout (cria branch local)" : "Checkout (detached)", fn: () => branchDefault(r) }];
   if (!r.head) items.push(
-    { label: `Merge ${r.name} → ${cur}`, fn: () => run("Merge", () => git(["merge", "--no-edit", r.name])) },
-    r.kind !== "tag" && { label: `Rebase ${cur} em ${r.name}`, fn: async () => { if (await confirmBox("Rebase?", `Reescreve os commits de ${cur} em cima de ${r.name}.`, "Rebase", false)) run("Rebase", () => git(["rebase", r.name])); } },
+    { label: `Merge ${r.name} → ${cur}`, fn: () => runUndo("Merge", () => git(["merge", "--no-edit", r.name])) },
+    r.kind !== "tag" && { label: `Rebase ${cur} em ${r.name}`, fn: async () => { if (await confirmBox("Rebase?", `Reescreve os commits de ${cur} em cima de ${r.name}.`, "Rebase", false)) runUndo("Rebase", () => git(["rebase", r.name])); } },
+    { label: `Comparar com ${cur}…`, fn: () => compareBranches(cur, r.name) },
   );
   if (r.kind === "local") items.push(
     { label: "Nova branch a partir desta…", fn: () => newBranch(r.name) },
@@ -1454,6 +1467,53 @@ async function removeWorktree(w) {
   if (norm(w.path) === S.repo) removeRepo(S.repo);
 }
 
+// ---------- desfazer qualquer operação: reflog do HEAD ----------
+async function reflogPanel() {
+  const out = await git(["reflog", "-n150", "--format=%H%x1f%gs%x1f%ct"]).catch(() => "");
+  const list = out.split("\n").filter(Boolean).map((l) => { const [sha, what, at] = l.split("\x1f"); return { sha, what, at: +at }; });
+  const p = panel("Histórico de operações", `<p class="note">Cada linha é um ponto onde o HEAD esteve. "Voltar para cá" move ${esc(S.st.head)} para aquele ponto (reset --keep): commits desfeitos continuam recuperáveis aqui, e alterações não commitadas nunca são apagadas.</p>
+    <div class="plist">${list.map((r, i) => `<div class="prow rf" data-i="${i}"><div class="cl1"><span class="mono dim">${r.sha.slice(0, 7)}</span><span class="cmsg">${esc(r.what)}</span><span class="when">${ago(r.at)} · ${fmtDate(r.at)}</span>${i ? `<button class="sm" data-go="${i}">Voltar para cá</button>` : `<span class="ref head">atual</span>`}</div></div>`).join("")}</div>`);
+  $(".plist", p).onclick = async (e) => {
+    const r = list[e.target.dataset.go]; if (!r) return;
+    p.close();
+    if (await confirmBox("Voltar para este ponto?", `${S.st.head} vai apontar para ${r.sha.slice(0, 7)} (${r.what}).`, "Voltar", false)) runUndo("Voltando no reflog", () => git(["reset", "--keep", r.sha]));
+  };
+}
+
+// ---------- comparar branches ----------
+async function compareBranches(a, b) {
+  const [onlyB, onlyA, names, mb] = await Promise.all([
+    commitsIn(`${a}..${b}`), commitsIn(`${b}..${a}`),
+    git(["diff", "--name-status", "-z", "-M", `${a}...${b}`]).catch(() => ""),
+    git(["merge-base", a, b]).then((x) => x.trim()).catch(() => ""),
+  ]);
+  const parts = names.split("\0").filter(Boolean), files = [];
+  for (let i = 0; i < parts.length; i++) {
+    const s = parts[i][0];
+    if (s === "R" || s === "C") { files.push({ s, orig: parts[i + 1], path: parts[i + 2] }); i += 2; } else files.push({ s, path: parts[++i] });
+  }
+  const items = [...onlyB.map((c) => ({ c })), ...onlyA.map((c) => ({ c })), ...files.map((f) => ({ f }))];
+  let i = 0;
+  const crow = (c) => `<div class="prow" data-i="${i++}"><div class="cl1"><span class="mono dim">${c.sha.slice(0, 7)}</span><span class="cmsg">${esc(c.subject)}</span></div><div class="cfoot"><b>${esc(c.author)}</b> · ${ago(c.at)} · ${fmtDate(c.at)}</div></div>`;
+  const frow = (f) => `<div class="prow" data-i="${i++}"><div class="cl1"><span class="st st-${f.s}">${f.s}</span><span class="path">${pathHtml(f.path)}</span></div></div>`;
+  const p = panel(`Comparar ${b} com ${a}`, `<div class="pcols"><div class="pside"><div class="plist">
+      <div class="psec">Em ${esc(b)}, não em ${esc(a)} · ${onlyB.length}</div>${onlyB.map(crow).join("") || `<div class="note">Nada.</div>`}
+      <div class="psec">Em ${esc(a)}, não em ${esc(b)} · ${onlyA.length}</div>${onlyA.map(crow).join("") || `<div class="note">Nada.</div>`}
+      <div class="psec">Arquivos que ${esc(b)} muda · ${files.length}</div>${files.map(frow).join("") || `<div class="note">Nenhum.</div>`}
+    </div></div><div class="diff pmain" id="cmpDiff"><div class="note">${onlyB.length} commit(s) a trazer, ${files.length} arquivo(s) diferentes. Selecione um item.</div></div></div>`);
+  let seq = 0;
+  const pick = navList($(".plist", p), items.length, async (k) => {
+    const it = items[k], my = ++seq, el = $("#cmpDiff", p);
+    if (it.f && IMG.test(it.f.path)) return showImages(el, it.f.s !== "A" && mb ? `${mb}:${it.f.orig || it.f.path}` : null, it.f.s !== "D" ? `${b}:${it.f.path}` : null, it.f.path, () => my === seq);
+    const d = it.f
+      ? await git(["diff", "--no-ext-diff", "-M", ...diffFlags(), `${a}...${b}`, "--", ...(it.f.orig ? [it.f.orig, it.f.path] : [it.f.path])])
+      : await git(["show", "--format=", "--no-ext-diff", "-M", ...diffFlags(), it.c.sha]);
+    if (my === seq) renderDiff(el, parseDiff(d), { path: it.f?.path || "" });
+  });
+  $(".plist", p).focus();
+  if (items.length) pick(0);
+}
+
 // ---------- remoto ----------
 async function webUrl() {
   const remote = S.remotes.includes("origin") ? "origin" : S.remotes[0];
@@ -1503,6 +1563,7 @@ async function doFetch() {
 async function doPull(rebase = false) {
   const before = S.st.oid;
   if (!(await netRun("pull", "Puxando", () => git(["pull", rebase ? "--rebase" : "--no-rebase"])))) return;
+  if (before && before !== S.st.oid) toast("Pull: feito.", false, { label: "Desfazer", fn: () => run("Desfazendo pull", () => git(["reset", "--keep", before])) });
   const got = before && before !== "(initial)" ? await commitsIn(`${before}..HEAD`) : [];
   report("Pull concluído", got.length ? `<p class="big">↓ Recebido(s) <b>${got.length}</b> commit(s) em <b>${esc(S.st.head)}</b>.</p>${commitListHtml(got)}` : `<p class="big ok">✓ Já estava atualizada. Nada novo para trazer.</p>`);
 }
@@ -1541,7 +1602,8 @@ function moreMenu(e) {
     "-",
     { label: "Pull com rebase", fn: () => doPull(true) },
     { label: "Push forçado (with lease)…", fn: () => doPush(true) },
-    { label: "Desfazer último commit (mantém alterações)", fn: async () => { if (await confirmBox("Desfazer último commit?", "git reset --soft HEAD~1 — as alterações voltam para o stage.", "Desfazer", false)) run("Desfazendo commit", () => git(["reset", "--soft", "HEAD~1"])); } },
+    { label: "Desfazer último commit (mantém alterações)", fn: async () => { if (await confirmBox("Desfazer último commit?", "git reset --soft HEAD~1 — as alterações voltam para o stage.", "Desfazer", false)) runUndo("Desfazendo commit", () => git(["reset", "--soft", "HEAD~1"])); } },
+    { label: "Histórico de operações (desfazer)…", fn: reflogPanel },
     "-",
     { label: "Remotes…", fn: () => remotesDialog() },
     { label: "Otimizar repositório (fsmonitor, commit-graph)", fn: optimizeRepo },

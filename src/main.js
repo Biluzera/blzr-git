@@ -18,6 +18,8 @@ const S = {
   sel: null, // arquivo selecionado em Alterações
   diff: null, // diff atual parseado
   lineSel: new Set(),
+  multi: new Set(), // arquivos selecionados com Ctrl/Shift (chave área:caminho)
+  anchor: null,
   log: [], logDone: false, logAll: false, logQuery: "", lanes: [], commit: null,
   logStale: false, // HEAD/refs mudaram desde que o histórico foi carregado
   pending: [], pendingKey: "", // commits locais ainda não enviados (mais novo primeiro)
@@ -363,7 +365,7 @@ async function cloneDialog() {
 $("#cloneRepo").onclick = cloneDialog;
 
 async function openRepo(r) {
-  S.repo = r; S.st = null; S.sel = null; S.diff = null; S.log = []; S.logDone = false; S.commit = null; S.pending = []; S.pendingKey = "";
+  S.repo = r; S.st = null; S.sel = null; S.multi.clear(); S.anchor = null; S.diff = null; S.log = []; S.logDone = false; S.commit = null; S.pending = []; S.pendingKey = "";
   saveRepos();
   $("#repoTitle").textContent = r ? label(r) : "";
   if (!r) { renderRepos(); renderEmpty(); return; }
@@ -513,14 +515,32 @@ function viewChanges() {
       }
     };
     const list = $("#fileList");
+    // clique: só ele; Ctrl: alterna; Shift: intervalo desde o último clique (como no Explorer)
     list.onclick = (e) => {
       const row = e.target.closest(".vrow"); if (!row) return;
-      const it = list._items[row.dataset.i];
-      if (e.target.closest(".act")) return fileAction(it, e.target.closest(".act").dataset.a);
-      if (!it.h) { S.sel = { path: it.path, area: it.area }; S.lineSel.clear(); drawFiles(); showDiff(); }
+      const i = +row.dataset.i, items = list._items, it = items[i];
+      const act = e.target.closest(".act");
+      if (act) return fileAction(it.h || !S.multi.has(keyOf(it)) ? [it] : selectedFiles(), act.dataset.a);
+      if (it.h) return;
+      if (e.ctrlKey) { S.multi.has(keyOf(it)) ? S.multi.delete(keyOf(it)) : S.multi.add(keyOf(it)); S.anchor = i; }
+      else if (e.shiftKey && S.anchor != null) {
+        const [a, b] = [Math.min(S.anchor, i), Math.max(S.anchor, i)];
+        S.multi = new Set(items.slice(a, b + 1).filter((x) => !x.h).map(keyOf));
+      } else { S.multi = new Set([keyOf(it)]); S.anchor = i; }
+      S.sel = { path: it.path, area: it.area };
+      S.lineSel.clear(); drawFiles(); showDiff();
     };
-    list.ondblclick = (e) => { const it = list._items[e.target.closest(".vrow")?.dataset.i]; if (it && !it.h) fileAction(it, it.area === "staged" ? "unstage" : "stage"); };
-    list.oncontextmenu = (e) => { const it = list._items[e.target.closest(".vrow")?.dataset.i]; if (it && !it.h) fileMenu(e, it); };
+    list.ondblclick = (e) => {
+      const it = list._items[e.target.closest(".vrow")?.dataset.i];
+      if (it && !it.h && !e.target.closest(".act")) fileAction(S.multi.has(keyOf(it)) ? selectedFiles() : [it], it.area === "staged" ? "unstage" : "stage");
+    };
+    list.oncontextmenu = (e) => {
+      const i = e.target.closest(".vrow")?.dataset.i, it = list._items[i];
+      if (!it || it.h) return;
+      if (!S.multi.has(keyOf(it))) { S.multi = new Set([keyOf(it)]); S.anchor = +i; S.sel = { path: it.path, area: it.area }; drawFiles(); showDiff(); }
+      const sel = selectedFiles();
+      sel.length > 1 ? multiMenu(e, sel) : fileMenu(e, it);
+    };
   }
   drawFiles();
   const lc = $("#lastCommit"), p = S.pending;
@@ -548,16 +568,23 @@ function drawFiles() {
     ? `<span>${esc(it.label)} · ${it.n}</span>${it.act ? `<button class="sm act" style="visibility:visible" data-a="${it.area === "staged" ? "unstageAll" : "stageAll"}">${it.act}</button>` : ""}`
     : `<span class="st st-${esc(it.code)}">${esc(it.code)}</span><span class="path" title="${esc(it.orig ? it.orig + " → " + it.path : it.path)}">${pathHtml(it.path)}</span>
        <button class="sm act" data-a="${it.area === "staged" ? "unstage" : it.area === "conflict" ? "resolve" : "stage"}">${it.area === "staged" ? "−" : it.area === "conflict" ? "✓" : "+"}</button>`;
-  row.cls = (it) => (it.h ? "ghead" : S.sel && it.path === S.sel.path && it.area === S.sel.area ? "on" : "");
+  const live = new Set(items.filter((x) => !x.h).map(keyOf));
+  for (const k of S.multi) if (!live.has(k)) S.multi.delete(k); // some o que mudou de área ou foi commitado
+  row.cls = (it) => (it.h ? "ghead" : S.multi.has(keyOf(it)) || (S.sel && it.path === S.sel.path && it.area === S.sel.area) ? "on" : "");
   vlist(list, items, 26, row);
 }
 
-async function fileAction(it, a) {
-  const p = it.path;
-  const paths = it.orig ? [it.orig, p] : [p];
-  if (a === "stage") return run("Stage", () => git(["add", "-A", "--", ...paths]));
-  if (a === "unstage") return run("Unstage", () => git(["restore", "--staged", "--", ...paths]));
-  if (a === "resolve") return run("Marcando resolvido", () => git(["add", "--", p]));
+const keyOf = (it) => it.area + ":" + it.path;
+const selectedFiles = () => ($("#fileList")._items || []).filter((x) => !x.h && S.multi.has(keyOf(x)));
+// caminhos pelo stdin: centenas de arquivos não estouram o limite de linha de comando do Windows
+const viaStdin = (cmd, paths) => git([...cmd, "--pathspec-from-file=-", "--pathspec-file-nul"], { stdin: paths.join("\0") });
+
+async function fileAction(items, a) {
+  const pick = (area) => items.filter((x) => x.area === area).flatMap((x) => (x.orig ? [x.orig, x.path] : [x.path]));
+  const n = () => (items.length > 1 ? ` (${items.length})` : "");
+  if (a === "stage") return run("Stage" + n(), () => viaStdin(["add", "-A"], pick("unstaged")));
+  if (a === "unstage") return run("Unstage" + n(), () => viaStdin(["restore", "--staged"], pick("staged")));
+  if (a === "resolve") return run("Marcando resolvido", () => viaStdin(["add"], pick("conflict")));
   if (a === "stageAll") return run("Stage tudo", () => git(["add", "-A"]));
   if (a === "unstageAll") return run("Unstage tudo", () => git(["reset", "-q"]));
 }
@@ -566,11 +593,11 @@ function fileMenu(e, it) {
   const abs = S.repo + "\\" + norm(it.path);
   const ext = it.path.includes(".") ? "*." + it.path.split(".").pop() : null;
   menu(e, [
-    it.area === "unstaged" && { label: "Stage", fn: () => fileAction(it, "stage") },
-    it.area === "staged" && { label: "Unstage", fn: () => fileAction(it, "unstage") },
+    it.area === "unstaged" && { label: "Stage", fn: () => fileAction([it], "stage") },
+    it.area === "staged" && { label: "Unstage", fn: () => fileAction([it], "unstage") },
     it.area === "conflict" && { label: "Usar a versão --ours (minha)", fn: () => run("Usando ours", async () => { await git(["checkout", "--ours", "--", it.path]); await git(["add", "--", it.path]); }) },
     it.area === "conflict" && { label: "Usar a versão --theirs (deles)", fn: () => run("Usando theirs", async () => { await git(["checkout", "--theirs", "--", it.path]); await git(["add", "--", it.path]); }) },
-    it.area === "conflict" && { label: "Marcar como resolvido", fn: () => fileAction(it, "resolve") },
+    it.area === "conflict" && { label: "Marcar como resolvido", fn: () => fileAction([it], "resolve") },
     "-",
     { label: "Abrir no VS Code", fn: () => invoke("open_in", { app: "code", path: abs }).catch(toast) },
     { label: "Mostrar no Explorer", fn: () => T.opener.revealItemInDir(abs) },
@@ -583,18 +610,33 @@ function fileMenu(e, it) {
   ]);
 }
 
+function multiMenu(e, sel) {
+  const by = (a) => sel.filter((x) => x.area === a);
+  const [uns, stg, cf] = [by("unstaged"), by("staged"), by("conflict")];
+  menu(e, [
+    uns.length && { label: `Stage ${uns.length} arquivo(s)`, fn: () => fileAction(uns, "stage") },
+    stg.length && { label: `Unstage ${stg.length} arquivo(s)`, fn: () => fileAction(stg, "unstage") },
+    cf.length && { label: `Marcar ${cf.length} como resolvido(s)`, fn: () => fileAction(cf, "resolve") },
+    { label: "Copiar caminhos", fn: () => navigator.clipboard.writeText(sel.map((x) => x.path).join("\n")) },
+    "-",
+    uns.length && { label: `Descartar ${uns.length} arquivo(s)`, danger: true, fn: () => discard(uns) },
+  ]);
+}
+
 async function ignore(pattern) {
   await invoke("append_gitignore", { repo: S.repo, line: "/" === pattern[0] || pattern.startsWith("*") ? pattern : "/" + pattern }).catch((e) => toast(e, true));
   refresh();
 }
 
 async function discard(items) {
-  if (!(await confirmBox("Descartar alterações?", items.map((i) => i.path).join("\n") + "\n\nIsso não pode ser desfeito.", "Descartar"))) return;
+  const shown = items.slice(0, 15).map((i) => i.path).join("\n") + (items.length > 15 ? `\n… e mais ${items.length - 15}` : "");
+  if (!(await confirmBox(`Descartar ${items.length} arquivo(s)?`, shown + "\n\nIsso não pode ser desfeito.", "Descartar"))) return;
   const tracked = items.filter((i) => !i.untracked).map((i) => i.path);
   const untracked = items.filter((i) => i.untracked).map((i) => i.path);
   run("Descartando", async () => {
-    if (tracked.length) await git(["restore", "--worktree", "--", ...tracked]);
-    if (untracked.length) await git(["clean", "-f", "--", ...untracked]);
+    if (tracked.length) await viaStdin(["restore", "--worktree"], tracked);
+    // git clean não aceita pathspec pelo stdin: vai em lotes para não estourar a linha de comando
+    for (let i = 0; i < untracked.length; i += 100) await git(["clean", "-f", "--", ...untracked.slice(i, i + 100)]);
   });
 }
 async function discardAll() {

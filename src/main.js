@@ -1,5 +1,6 @@
 import { parseDiff, partialPatch } from "./patch.js";
 import { highlight, langOf } from "./highlight.js";
+import { makeFilter, groupKey, GROUPS, TYPES, fileIcon } from "./files.js";
 const T = window.__TAURI__;
 const invoke = T.core.invoke;
 const $ = (s, el = document) => el.querySelector(s);
@@ -20,6 +21,8 @@ const S = {
   lineSel: new Set(),
   multi: new Set(), // arquivos selecionados com Ctrl/Shift (chave área:caminho)
   anchor: null,
+  fq: "", // filtro da lista de alterações
+  closed: new Set(), // grupos recolhidos (área|agrupamento|nome)
   log: [], logDone: false, logAll: false, logQuery: "", lanes: [], commit: null,
   logStale: false, // HEAD/refs mudaram desde que o histórico foi carregado
   pending: [], pendingKey: "", // commits locais ainda não enviados (mais novo primeiro)
@@ -477,10 +480,20 @@ function fileItems() {
   const conflicts = f.filter((x) => x.conflict);
   const staged = f.filter((x) => !x.conflict && !x.untracked && x.xy[0] !== ".");
   const unstaged = f.filter((x) => !x.conflict && (x.untracked || x.xy[1] !== "."));
+  const filt = makeFilter(S.fq), by = localStorage.groupBy || "";
   const group = (label, list, area, act) => {
-    if (!list.length) return;
-    items.push({ h: true, label, n: list.length, area, act });
-    for (const x of list) items.push({ ...x, area, code: area === "staged" ? x.xy[0] : x.untracked ? "?" : area === "conflict" ? "U" : x.xy[1] });
+    let rows = list.map((x) => ({ ...x, area, code: area === "staged" ? x.xy[0] : x.untracked ? "?" : area === "conflict" ? "U" : x.xy[1] }));
+    if (filt) rows = rows.filter(filt);
+    if (!rows.length) return;
+    items.push({ h: true, label, n: filt ? `${rows.length} de ${list.length}` : rows.length, area, act, files: rows, part: !!filt });
+    if (!by) return items.push(...rows);
+    const m = new Map();
+    for (const r of rows) { const k = groupKey(r, by); m.has(k) ? m.get(k).push(r) : m.set(k, [r]); }
+    for (const [k, fs] of [...m].sort((a, b) => a[0].localeCompare(b[0]))) {
+      const ck = `${area}|${by}|${k}`, closed = S.closed.has(ck);
+      items.push({ h: true, sub: true, label: k, n: fs.length, area, files: fs, ck, closed });
+      if (!closed) items.push(...fs);
+    }
   };
   group("Conflitos", conflicts, "conflict");
   group("Em stage", staged, "staged", "Tirar tudo");
@@ -492,6 +505,13 @@ function viewChanges() {
   const v = $("#view");
   if (!$("#fileList", v)) {
     v.innerHTML = `<div class="col left">
+        <div class="ftools">
+          <input id="fq" placeholder="Filtrar…  ext:lua  tipo:M  nome:  pasta:  res:" spellcheck="false"
+            title="Termos separados por espaço; todos precisam bater.&#10;texto solto: parte do caminho&#10;ext:lua,js · tipo:M / tipo:novo / tipo:excluido · nome:grip · pasta:weapons · res:dtt_jobs&#10;-termo exclui (ex.: -ext:ydr)&#10;Esc limpa" />
+          <select id="fby" title="Agrupar por">
+            <option value="">Agrupar: padrão</option>${Object.entries(GROUPS).map(([k, l]) => `<option value="${k}">Agrupar: ${l}</option>`).join("")}
+          </select>
+        </div>
         <div id="fileList" class="vlist"></div>
         <div class="gutter y" data-axis="y" data-side="next" data-var="--commit-h" data-min="150" data-max="700"></div>
         <form id="commitBox">
@@ -516,13 +536,21 @@ function viewChanges() {
         sum.value = s || ""; desc.value = d.join("\n").trim();
       }
     };
+    const fq = $("#fq"), fby = $("#fby");
+    fq.value = S.fq; fby.value = localStorage.groupBy || "";
+    fq.oninput = () => { S.fq = fq.value; drawFiles(); };
+    fq.onkeydown = (e) => { if (e.key === "Escape" && fq.value) { e.stopPropagation(); fq.value = S.fq = ""; drawFiles(); } };
+    fby.onchange = () => { localStorage.groupBy = fby.value; drawFiles(); };
     const list = $("#fileList");
     // clique: só ele; Ctrl: alterna; Shift: intervalo desde o último clique (como no Explorer)
     list.onclick = (e) => {
       const row = e.target.closest(".vrow"); if (!row) return;
       const i = +row.dataset.i, items = list._items, it = items[i];
       const act = e.target.closest(".act");
-      if (act) return fileAction(it.h || !S.multi.has(keyOf(it)) ? [it] : selectedFiles(), act.dataset.a);
+      // cabeçalho de grupo, ou área com filtro: age só nos arquivos listados embaixo dele
+      if (act && it.h) return fileAction(it.sub || it.part ? it.files : [it], it.sub || it.part ? (it.area === "staged" ? "unstage" : "stage") : act.dataset.a);
+      if (act) return fileAction(!S.multi.has(keyOf(it)) ? [it] : selectedFiles(), act.dataset.a);
+      if (it.sub) { it.closed ? S.closed.delete(it.ck) : S.closed.add(it.ck); return drawFiles(); }
       if (it.h) return;
       if (e.ctrlKey) { S.multi.has(keyOf(it)) ? S.multi.delete(keyOf(it)) : S.multi.add(keyOf(it)); S.anchor = i; }
       else if (e.shiftKey && S.anchor != null) {
@@ -565,14 +593,20 @@ function drawFiles() {
   const list = $("#fileList");
   const items = fileItems();
   list._items = items;
-  if (!items.length) { list.innerHTML = `<div class="empty">Nada para commitar ✓</div>`; return; }
-  const row = (it) => it.h
-    ? `<span>${esc(it.label)} · ${it.n}</span>${it.act ? `<button class="sm act" style="visibility:visible" data-a="${it.area === "staged" ? "unstageAll" : "stageAll"}">${it.act}</button>` : ""}`
-    : `<span class="st st-${esc(it.code)}">${esc(it.code)}</span><span class="path" title="${esc(it.orig ? it.orig + " → " + it.path : it.path)}">${pathHtml(it.path)}</span>
+  if (!S.st.files.length) { list.innerHTML = `<div class="empty">Nada para commitar ✓</div>`; return; }
+  if (!items.length) { list.innerHTML = `<div class="empty">Nenhum arquivo bate com o filtro.</div>`; return; }
+  const ico = (p) => { const [t, bg, fg = "#fff"] = fileIcon(p); return `<span class="fi" style="background:${bg};color:${fg}">${esc(t)}</span>`; };
+  const subAct = (it) => (it.area === "conflict" ? "" : `<button class="sm act" data-a="grp">${it.area === "staged" ? "−" : "+"}</button>`);
+  const row = (it) => it.sub
+    ? `<span class="car">${it.closed ? "▸" : "▾"}</span><span class="path" title="${esc(it.label)}">${esc(it.label)}</span><span class="dim">${it.n}</span>${subAct(it)}`
+    : it.h
+    ? `<span>${esc(it.label)} · ${it.n}</span>${it.act ? `<button class="sm act" style="visibility:visible" data-a="${it.area === "staged" ? "unstageAll" : "stageAll"}">${it.part ? (it.area === "staged" ? "Tirar estes" : "Stage estes") : it.act}</button>` : ""}`
+    : `${ico(it.path)}<span class="path" title="${esc(it.orig ? it.orig + " → " + it.path : it.path)}">${pathHtml(it.path)}</span>
+       <span class="st st-${esc(it.code)}" title="${esc(TYPES[it.code] || it.code)}">${esc(it.code)}</span>
        <button class="sm act" data-a="${it.area === "staged" ? "unstage" : it.area === "conflict" ? "resolve" : "stage"}">${it.area === "staged" ? "−" : it.area === "conflict" ? "✓" : "+"}</button>`;
   const live = new Set(items.filter((x) => !x.h).map(keyOf));
   for (const k of S.multi) if (!live.has(k)) S.multi.delete(k); // some o que mudou de área ou foi commitado
-  row.cls = (it) => (it.h ? "ghead" : S.multi.has(keyOf(it)) || (S.sel && it.path === S.sel.path && it.area === S.sel.area) ? "on" : "");
+  row.cls = (it) => (it.sub ? "gsub" : it.h ? "ghead" : S.multi.has(keyOf(it)) || (S.sel && it.path === S.sel.path && it.area === S.sel.area) ? "on" : "");
   vlist(list, items, 26, row);
 }
 

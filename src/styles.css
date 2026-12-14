@@ -33,7 +33,7 @@ button:disabled { opacity: .5; cursor: default; }
 .empty button { margin: 6px; }
 
 /* sidebar */
-#side { width: 240px; display: flex; flex-direction: column; background: var(--bg2); border-right: 1px solid var(--line); }
+#side { width: var(--side-w, 240px); flex: none; display: flex; flex-direction: column; background: var(--bg2); }
 .brand { display: flex; align-items: center; gap: 8px; padding: 10px 10px 8px 12px; font-size: 16px; letter-spacing: .5px; }
 .brand img { width: 30px; height: 30px; }
 .grp { display: flex; align-items: center; gap: 6px; padding: 7px 12px 5px; font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .6px; color: var(--dim); cursor: pointer; border-top: 1px solid var(--line); }
@@ -71,7 +71,16 @@ main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 
 /* panes */
 .col { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
-.left { width: 380px; border-right: 1px solid var(--line); }
+.left { width: var(--left-w, 380px); flex: none; }
+#histLeft { width: var(--hist-w, 55%); flex: none; }
+/* divisórias arrastáveis */
+.gutter { flex: none; width: 5px; margin: 0 -2px; z-index: 2; cursor: col-resize; position: relative; }
+.gutter::after { content: ""; position: absolute; inset: 0 2px; background: var(--line); }
+.gutter.y { width: auto; height: 5px; margin: -2px 0; cursor: row-resize; }
+.gutter.y::after { inset: 2px 0; }
+.gutter:hover::after, .resizing-x .gutter:not(.y)::after, .resizing-y .gutter.y::after { background: var(--acc); }
+body.resizing-x { cursor: col-resize; } body.resizing-y { cursor: row-resize; }
+body.resizing-x *, body.resizing-y * { user-select: none !important; }
 .grow { flex: 1; }
 .bar { display: flex; align-items: center; gap: 6px; padding: 6px 10px; border-bottom: 1px solid var(--line); min-height: 38px; }
 .bar input { flex: 1; min-width: 0; }
@@ -90,8 +99,8 @@ main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 .vrow:hover .act, .vrow.on .act { visibility: visible; }
 
 /* commit box */
-#commitBox { display: flex; flex-direction: column; gap: 6px; padding: 10px; border-top: 1px solid var(--line); background: var(--bg2); }
-#commitBox textarea { resize: vertical; min-height: 54px; }
+#commitBox { display: flex; flex-direction: column; gap: 6px; padding: 10px; background: var(--bg2); flex: none; height: var(--commit-h, auto); overflow: auto; }
+#commitBox textarea { resize: none; min-height: 54px; flex: 1; }
 #commitBox .row { display: flex; gap: 6px; align-items: center; }
 #commitBox .row button { flex: 1; }
 

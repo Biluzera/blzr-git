@@ -117,6 +117,33 @@ function menu(e, items) {
 }
 document.addEventListener("mousedown", (e) => { if (!$("#menu").contains(e.target)) $("#menu").hidden = true; });
 
+// divisórias arrastáveis: o tamanho vira uma variável CSS salva; duplo clique volta ao padrão
+const root = document.documentElement.style;
+for (const k of Object.keys(localStorage)) if (k.startsWith("size--")) root.setProperty(k.slice(4), localStorage[k]);
+document.addEventListener("pointerdown", (e) => {
+  const g = e.target.closest(".gutter");
+  if (!g || e.button !== 0) return;
+  e.preventDefault();
+  const x = g.dataset.axis === "x", next = g.dataset.side === "next";
+  const t = next ? g.nextElementSibling : g.previousElementSibling;
+  const start = x ? e.clientX : e.clientY, size = x ? t.offsetWidth : t.offsetHeight;
+  g.setPointerCapture(e.pointerId);
+  document.body.classList.add(x ? "resizing-x" : "resizing-y");
+  g.onpointermove = (ev) => {
+    const d = (x ? ev.clientX : ev.clientY) - start;
+    root.setProperty(g.dataset.var, Math.max(+g.dataset.min, Math.min(+g.dataset.max, size + (next ? -d : d))) + "px");
+  };
+  g.onpointerup = () => {
+    g.onpointermove = g.onpointerup = null;
+    document.body.classList.remove("resizing-x", "resizing-y");
+    localStorage["size" + g.dataset.var] = root.getPropertyValue(g.dataset.var);
+  };
+});
+document.addEventListener("dblclick", (e) => {
+  const g = e.target.closest(".gutter");
+  if (g) { root.removeProperty(g.dataset.var); delete localStorage["size" + g.dataset.var]; }
+});
+
 // lista virtual: só desenha as linhas visíveis (históricos e status gigantes)
 function vlist(el, items, h, row, onEnd) {
   const top = el.scrollTop;
@@ -399,6 +426,7 @@ function viewChanges() {
   if (!$("#fileList", v)) {
     v.innerHTML = `<div class="col left">
         <div id="fileList" class="vlist"></div>
+        <div class="gutter y" data-axis="y" data-side="next" data-var="--commit-h" data-min="150" data-max="700"></div>
         <form id="commitBox">
           <input id="cSum" placeholder="Resumo do commit (obrigatório)" spellcheck="false" />
           <textarea id="cDesc" placeholder="Descrição" spellcheck="false"></textarea>
@@ -407,6 +435,7 @@ function viewChanges() {
         </form>
         <div id="lastCommit"></div>
       </div>
+      <div class="gutter" data-axis="x" data-var="--left-w" data-min="220" data-max="1400"></div>
       <div class="col grow"><div class="bar" id="diffBar"></div><div class="diff" id="diffPane"></div></div>`;
     const sum = $("#cSum"), desc = $("#cDesc");
     sum.value = localStorage["msg:" + S.repo] || "";
@@ -678,12 +707,13 @@ async function viewHistory() {
   const v = $("#view");
   if (S.logStale) { S.log = []; S.logDone = false; S.logStale = false; }
   if (!$("#logList", v)) {
-    v.innerHTML = `<div class="col grow" style="max-width:60%">
+    v.innerHTML = `<div class="col" id="histLeft">
         <div class="bar"><input id="logQ" placeholder="Buscar na mensagem (Enter)" spellcheck="false" />
           <label class="dim"><input type="checkbox" id="logAll" /> Todas as branches</label></div>
         <div id="pendBar"></div>
         <div id="logList" class="vlist"></div></div>
-      <div class="col grow" id="commitPane" style="border-left:1px solid var(--line)"><div class="note">Selecione um commit.</div></div>`;
+      <div class="gutter" data-axis="x" data-var="--hist-w" data-min="300" data-max="1600"></div>
+      <div class="col grow" id="commitPane"><div class="note">Selecione um commit.</div></div>`;
     $("#logQ").value = S.logQuery; $("#logAll").checked = S.logAll;
     $("#logQ").onkeydown = (e) => { if (e.key === "Enter") { S.logQuery = e.target.value.trim(); S.log = []; S.logDone = false; viewHistory(); } };
     $("#logAll").onchange = (e) => { S.logAll = e.target.checked; S.log = []; S.logDone = false; viewHistory(); };
@@ -900,6 +930,7 @@ async function viewStash() {
   const list = out.split("\n").filter(Boolean).map((l) => { const [ref, msg, at] = l.split("\x1f"); return { ref, msg, at: +at }; });
   $("#view").innerHTML = `<div class="col left"><div class="bar"><button id="newStash" class="primary">Novo stash</button><span class="dim">${list.length} stash(es)</span></div>
       <div class="list" id="stList">${list.map((s, i) => `<div class="item" data-i="${i}"><span class="mono dim">${esc(s.ref)}</span><span class="grow">${esc(s.msg)}</span><span class="when">${ago(s.at)}</span></div>`).join("") || `<div class="empty">Nenhum stash.</div>`}</div></div>
+    <div class="gutter" data-axis="x" data-var="--left-w" data-min="220" data-max="1400"></div>
     <div class="col grow"><div class="bar" id="stBar"></div><div class="diff" id="stDiff"><div class="note">Selecione um stash.</div></div></div>`;
   $("#newStash").onclick = async () => {
     const r = await dialog({ title: "Novo stash", fields: [{ name: "m", label: "Mensagem" }, { name: "u", label: "Incluir arquivos novos (untracked)", type: "check", value: true }, { name: "s", label: "Só o que está em stage", type: "check" }], buttons: [{ id: "ok", label: "Guardar" }] });

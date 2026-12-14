@@ -33,6 +33,10 @@ const S = {
 S.groups = JSON.parse(localStorage.groups || "[]"); // [{ name, open, repos: [caminho] }]
 S.alias = JSON.parse(localStorage.alias || "{}"); // caminho -> apelido
 const label = (r) => S.alias[r] || base(r);
+S.rs = {}; // status resumido de cada repositório da lateral: { n, ahead, behind }
+// preferências do app (⋯ › Configurações)
+const SET = Object.assign({ fetchMin: 5, fetchAll: true, notify: true, cloneDir: "" }, JSON.parse(localStorage.settings || "{}"));
+const saveSet = () => (localStorage.settings = JSON.stringify(SET));
 const saveRepos = () => {
   localStorage.repos = JSON.stringify(S.repos); localStorage.repo = S.repo || "";
   localStorage.groups = JSON.stringify(S.groups); localStorage.alias = JSON.stringify(S.alias);
@@ -184,7 +188,11 @@ function renderRepos() {
   const q = $("#repoFilter").value.toLowerCase();
   const match = (r) => !q || label(r).toLowerCase().includes(q) || r.toLowerCase().includes(q);
   const sub = (r) => (r === S.repo && S.st ? "⎇ " + S.st.head : S.alias[r] ? base(r) : r);
-  const item = (r) => `<div class="repo ${r === S.repo ? "on" : ""}" draggable="true" data-r="${esc(r)}" title="${esc(r)}">${esc(label(r))}<small>${esc(sub(r))}</small></div>`;
+  const badges = (r) => {
+    const x = S.rs[r]; if (!x) return "";
+    return `<span class="rbs">${x.n ? `<span class="rb ch" title="${x.n} alteração(ões)">●${x.n}</span>` : ""}${x.ahead ? `<span class="rb up" title="${x.ahead} commit(s) para enviar">↑${x.ahead}</span>` : ""}${x.behind ? `<span class="rb dn" title="${x.behind} commit(s) novo(s) no remoto">↓${x.behind}</span>` : ""}</span>`;
+  };
+  const item = (r) => `<div class="repo ${r === S.repo ? "on" : ""}" draggable="true" data-r="${esc(r)}" title="${esc(r)}"><div class="rl1"><span class="grow">${esc(label(r))}</span>${badges(r)}</div><small>${esc(sub(r))}</small></div>`;
   const grouped = new Set(S.groups.flatMap((g) => g.repos));
   let html = S.groups.map((g, gi) => {
     const list = g.repos.filter((r) => S.repos.includes(r) && match(r));
@@ -386,6 +394,41 @@ function renderEmpty() {
   $("#branchBtn").textContent = ""; $("#changeCount").textContent = ""; $("#banner").hidden = true;
 }
 
+// ---------- status de todos os repositórios (lateral) ----------
+async function repoStatus(r) {
+  const out = await git(["status", "--porcelain=v2", "-z", "--branch", "--untracked-files=normal"], { cwd: r }).catch(() => null);
+  if (out == null) return;
+  const st = parseStatus(out), prev = S.rs[r];
+  S.rs[r] = { n: st.files.length, ahead: st.ahead, behind: st.behind };
+  if (SET.notify && prev && st.behind > prev.behind) toast(`${label(r)}: ↓${st.behind} commit(s) novo(s) em ${st.upstream}`);
+}
+let scanAt = 0;
+async function scanRepos(force = false) {
+  if (!force && Date.now() - scanAt < 60000) return; // foco da janela: no máximo 1x por minuto
+  scanAt = Date.now();
+  const list = S.repos.filter((r) => r !== S.repo);
+  for (let i = 0; i < list.length; i += 4) await Promise.all(list.slice(i, i + 4).map(repoStatus));
+  renderRepos();
+}
+// fetch silencioso: o repositório aberto e, se ligado, todos os outros (um por vez)
+let fetching = false;
+async function backgroundFetch() {
+  if (fetching || busy) return;
+  fetching = true;
+  try {
+    if (S.repo && !S.state) {
+      const before = S.st?.behind || 0;
+      await git(["fetch", "--all", "--prune", "--quiet"]).catch(() => {});
+      await refresh();
+      if (SET.notify && S.st && S.st.behind > before) toast(`${label(S.repo)}: ↓${S.st.behind} commit(s) novo(s) em ${S.st.upstream}. Use Pull.`);
+    }
+    if (SET.fetchAll) for (const r of S.repos.filter((x) => x !== S.repo)) { await git(["fetch", "--all", "--prune", "--quiet"], { cwd: r }).catch(() => {}); await repoStatus(r); }
+    renderRepos();
+  } finally { fetching = false; }
+}
+let fetchTimer = null;
+const scheduleFetch = () => { clearInterval(fetchTimer); if (SET.fetchMin > 0) fetchTimer = setInterval(backgroundFetch, SET.fetchMin * 60000); };
+
 // ---------- status ----------
 function parseStatus(out) {
   const st = { head: "", oid: "", upstream: "", ahead: 0, behind: 0, files: [] };
@@ -425,6 +468,7 @@ async function refresh(full = false) {
       const prevOid = S.st?.oid;
       S.st = parseStatus(out);
       S.state = state;
+      S.rs[S.repo] = { n: S.st.files.length, ahead: S.st.ahead, behind: S.st.behind };
       const ms = performance.now() - t0;
       if (ms > 800 && !localStorage["warned:" + S.repo]) {
         localStorage["warned:" + S.repo] = 1;
@@ -1411,14 +1455,14 @@ async function checkUpdate(manual = false) {
 window.addEventListener("unhandledrejection", (e) => toast(String(e.reason?.message || e.reason), true));
 window.addEventListener("error", (e) => toast(e.message, true));
 T.event.listen("repo-changed", () => { if (!busy) refresh(); });
-window.addEventListener("focus", () => refresh());
+window.addEventListener("focus", () => { refresh(); scanRepos(); });
 document.addEventListener("keydown", (e) => {
   if (e.ctrlKey && e.key >= "1" && e.key <= "5") { S.tab = ["changes", "history", "branches", "stash", "worktrees"][e.key - 1]; renderTab(); }
   if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "p") $("#pushBtn").click();
   if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "l") $("#pullBtn").click();
 });
-// fetch automático a cada 5 min (silencioso) para os contadores ↑↓ ficarem certos
-setInterval(() => { if (S.repo && !busy && !S.state) git(["fetch", "--all", "--prune", "--quiet"]).then(refresh, () => {}); }, 5 * 60 * 1000);
+// fetch automático (intervalo nas Configurações) para os contadores ↑↓ ficarem certos
+scheduleFetch();
 setInterval(checkUpdate, 6 * 3600 * 1000);
 
 (async () => {
@@ -1427,5 +1471,6 @@ setInterval(checkUpdate, 6 * 3600 * 1000);
   renderRepos();
   if (S.repo && !S.repos.includes(S.repo)) S.repo = S.repos[0] || null;
   await openRepo(S.repo);
+  scanRepos(true);
   setTimeout(checkUpdate, 3000);
 })();

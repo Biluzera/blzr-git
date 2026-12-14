@@ -221,3 +221,9 @@ button.loading::before { content: ""; position: absolute; left: 9px; top: 50%; w
   background: repeating-conic-gradient(#2a2f38 0 25%, #1f232a 0 50%) 0 0 / 16px 16px; }
 .imgc.old .chk { border-color: rgba(248, 81, 73, .5); } .imgc.new .chk { border-color: rgba(63, 185, 80, .5); }
 .chk img { max-width: 100%; max-height: 60vh; image-rendering: auto; }
+/* status de cada repositório na lateral */
+.repo .rl1 { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.repo .rl1 .grow { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rbs { display: flex; gap: 3px; flex: none; }
+.rb { font: 600 10px/15px var(--mono); padding: 0 4px; border-radius: 8px; background: var(--bg3); }
+.rb.ch { color: var(--warn); } .rb.up { color: var(--acc); } .rb.dn { color: var(--ok); }

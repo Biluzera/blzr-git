@@ -227,3 +227,24 @@ button.loading::before { content: ""; position: absolute; left: 9px; top: 50%; w
 .rbs { display: flex; gap: 3px; flex: none; }
 .rb { font: 600 10px/15px var(--mono); padding: 0 4px; border-radius: 8px; background: var(--bg3); }
 .rb.ch { color: var(--warn); } .rb.up { color: var(--acc); } .rb.dn { color: var(--ok); }
+/* painel grande (histórico do arquivo, blame, comparar, rebase, PRs) */
+.dlg.huge { width: 94vw; height: 90vh; max-height: 90vh; max-width: none; padding: 0; gap: 0; overflow: hidden; }
+.phead { display: flex; align-items: center; gap: 8px; padding: 10px 14px; border-bottom: 1px solid var(--line); }
+.pbody { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.pcols { flex: 1; min-height: 0; display: flex; }
+.pside { width: 38%; min-width: 280px; display: flex; flex-direction: column; border-right: 1px solid var(--line); }
+.plist { flex: 1; overflow: auto; outline: none; }
+.prow { padding: 6px 10px; display: flex; flex-direction: column; gap: 3px; cursor: default; border-bottom: 1px solid #ffffff08; }
+.prow:hover { background: var(--hover); }
+.prow.on { background: var(--sel); }
+.plist:focus .prow.on { box-shadow: inset 2px 0 0 var(--acc); }
+.pmain { flex: 1; min-width: 0; }
+.psec { padding: 6px 10px; color: var(--dim); font-size: 11px; text-transform: uppercase; letter-spacing: .6px; background: var(--bg2); position: sticky; top: 0; }
+/* blame */
+.blame { flex: 1; overflow: auto; }
+.bl { display: flex; white-space: pre-wrap; }
+.bl.bfirst { border-top: 1px solid #ffffff10; }
+.bl .bg { width: 330px; flex: none; padding: 0 8px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font: 11px/1.85 var(--font, inherit); color: #adb5bf; background: #ffffff05; }
+.bw { cursor: pointer; } .bw:hover b { color: var(--acc); text-decoration: underline; }
+.bl .n { width: 46px; flex: none; text-align: right; padding-right: 8px; color: #555d6c; user-select: none; }
+.bl .t { flex: 1; min-width: 0; padding-left: 4px; overflow-wrap: anywhere; color: #c9d1d9; }

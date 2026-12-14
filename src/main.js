@@ -10,6 +10,9 @@ const norm = (p) => p.replace(/\//g, "\\").replace(/\\$/, "");
 const base = (p) => norm(p).split("\\").pop();
 const EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 const DIFF_LIMIT = 4000; // linhas renderizadas antes do "mostrar tudo"
+// opções do diff (botões na barra do diff): lado a lado, ignorar espaços, destacar palavra
+const DIFF = Object.assign({ split: false, ws: false, word: true }, JSON.parse(localStorage.diffOpts || "{}"));
+const diffFlags = () => (DIFF.ws ? ["-w"] : []);
 
 const S = {
   repos: JSON.parse(localStorage.repos || "[]"),
@@ -126,6 +129,35 @@ function menu(e, items) {
   m.onclick = (ev) => { const i = ev.target.dataset.i; if (i != null) { m.hidden = true; items[i].fn(); } };
 }
 document.addEventListener("mousedown", (e) => { if (!$("#menu").contains(e.target)) $("#menu").hidden = true; });
+
+// painel grande sobre o app (histórico do arquivo, blame, comparar, rebase, PRs…); Esc fecha
+function panel(title, html) {
+  const m = $("#modal");
+  m.innerHTML = `<div class="dlg huge"><div class="phead"><h3>${esc(title)}</h3><span class="spacer"></span><button class="ghost" data-x title="Fechar (Esc)">✕</button></div><div class="pbody">${html}</div></div>`;
+  m.hidden = false;
+  const p = $(".dlg", m);
+  const close = () => { if (m.firstChild !== p) return; m.hidden = true; m.innerHTML = ""; document.removeEventListener("keydown", onKey, true); };
+  const onKey = (e) => { if (e.key === "Escape" && $("#menu").hidden) { e.stopPropagation(); close(); } };
+  document.addEventListener("keydown", onKey, true);
+  $("[data-x]", p).onclick = close;
+  p.close = close;
+  return p;
+}
+// lista navegável com ↑ ↓: rows = elementos com data-i, onPick(i) desenha o conteúdo
+function navList(box, count, onPick) {
+  let cur = -1;
+  const pick = (i) => {
+    if (i < 0 || i >= count) return;
+    cur = i;
+    box.querySelectorAll("[data-i].on").forEach((x) => x.classList.remove("on"));
+    const r = box.querySelector(`[data-i="${i}"]`); r?.classList.add("on"); r?.scrollIntoView({ block: "nearest" });
+    onPick(i);
+  };
+  box.tabIndex = 0;
+  box.onclick = (e) => { const r = e.target.closest("[data-i]"); if (r) pick(+r.dataset.i); };
+  box.onkeydown = (e) => { const d = { ArrowDown: 1, ArrowUp: -1 }[e.key]; if (d) { e.preventDefault(); pick(Math.max(0, Math.min(count - 1, cur + d))); } };
+  return pick;
+}
 
 // divisórias arrastáveis: o tamanho vira uma variável CSS salva; duplo clique volta ao padrão
 const root = document.documentElement.style;
@@ -702,6 +734,8 @@ function fileMenu(e, it) {
     { label: "Abrir no VS Code", fn: () => invoke("open_in", { app: "code", path: abs }).catch(toast) },
     { label: "Mostrar no Explorer", fn: () => T.opener.revealItemInDir(abs) },
     { label: "Copiar caminho", fn: () => navigator.clipboard.writeText(it.path) },
+    !it.untracked && { label: "Histórico do arquivo", fn: () => fileHistory(it.orig || it.path) },
+    !it.untracked && { label: "Blame (quem mexeu em cada linha)", fn: () => blameView(it.orig || it.path) },
     it.untracked && { label: `Ignorar este arquivo`, fn: () => ignore(it.path) },
     it.untracked && ext && { label: `Ignorar todos ${ext}`, fn: () => ignore(ext) },
     "-",
@@ -999,12 +1033,62 @@ async function showCommit(c) {
     renderDiff(el, parseDiff(out), { path: f.path });
   };
   box.onclick = (e) => { const r = e.target.closest("[data-f]"); if (r) pick(+r.dataset.f); };
+  box.oncontextmenu = (e) => {
+    const f = fl[e.target.closest("[data-f]")?.dataset.f]; if (!f) return;
+    menu(e, [
+      { label: "Histórico do arquivo", fn: () => fileHistory(f.path, c.sha) },
+      f.s !== "D" && { label: "Blame nesta versão", fn: () => blameView(f.path, c.sha) },
+      { label: "Copiar caminho", fn: () => navigator.clipboard.writeText(f.path) },
+    ]);
+  };
   box.onkeydown = (e) => {
     const d = { ArrowDown: 1, ArrowUp: -1 }[e.key]; if (!d) return;
     e.preventDefault();
     pick(Math.max(0, Math.min(fl.length - 1, +(box.dataset.cur ?? -1) + d)));
   };
   if (fl.length) pick(0);
+}
+
+// ---------- histórico do arquivo e blame ----------
+async function fileHistory(path, selectSha = null) {
+  const out = await git(["log", "--follow", "-M", "--name-status", `--format=%x1e%H%x1f%an%x1f%ae%x1f%at%x1f%s`, "--", path]);
+  const list = out.split("\x1e").filter((x) => x.trim()).map((rec) => {
+    const [head, ...rest] = rec.split("\n");
+    const [sha, author, email, at, subject] = head.split("\x1f");
+    const st = rest.find((l) => /^[A-Z]\d*\t/.test(l))?.split("\t") || [];
+    return { sha, author, email, at: +at, subject, s: st[0]?.[0] || "M", path: st[2] || st[1] || path, orig: st[2] ? st[1] : null };
+  });
+  const p = panel(`Histórico de ${path}`, `<div class="pcols">
+      <div class="pside"><div class="bar"><span class="dim">${list.length} commit(s)</span><span class="spacer"></span><button class="sm" id="fhBlame">Blame</button></div><div class="plist" id="fhList">${list.map((c, i) => `<div class="prow" data-i="${i}">
+        <div class="cl1"><span class="st st-${c.s}">${c.s}</span><span class="cmsg">${esc(c.subject)}</span></div>
+        <div class="cfoot">${avatar(c)}<b>${esc(c.author)}</b> · ${ago(c.at)} · ${fmtDate(c.at)} · <span class="mono">${c.sha.slice(0, 7)}</span></div></div>`).join("")}</div></div>
+      <div class="diff pmain" id="fhDiff"><div class="note">Selecione um commit.</div></div></div>`);
+  resolveAvatars(list);
+  $("#fhBlame", p).onclick = () => blameView(path);
+  let seq = 0;
+  const pick = navList($("#fhList", p), list.length, async (i) => {
+    const c = list[i], my = ++seq, el = $("#fhDiff", p);
+    if (IMG.test(c.path)) return showImages(el, c.s !== "A" ? `${c.sha}^:${c.orig || c.path}` : null, c.s !== "D" ? `${c.sha}:${c.path}` : null, c.path, () => my === seq);
+    const d = await git(["show", "--format=", "--no-ext-diff", "-M", ...diffFlags(), c.sha, "--", ...(c.orig ? [c.orig, c.path] : [c.path])]).catch((e) => e.message);
+    if (my === seq) renderDiff(el, parseDiff(d), { path: c.path });
+  });
+  pick(Math.max(0, list.findIndex((c) => c.sha === selectSha)));
+  $("#fhList", p).focus();
+}
+
+async function blameView(path, rev = null) {
+  const out = await git(["blame", "--porcelain", ...(rev ? [rev] : []), "--", path]).catch((e) => { toast(e.message, true); return null; });
+  if (out == null) return;
+  const { info, lines } = parseBlame(out), lang = langOf(path);
+  let html = "", prev = null;
+  for (const l of lines) {
+    const c = info[l.sha], first = l.sha !== prev;
+    prev = l.sha;
+    const who = first ? `<span class="bw" data-sha="${l.sha}" title="${esc(c.summary || "")}">${l.sha.startsWith("0000000") ? "<i>não commitado</i>" : `<b>${esc(c.author)}</b> ${fmtDate(c.at)} <span class="dim">${esc(c.summary || "")}</span>`}</span>` : "";
+    html += `<div class="bl ${first ? "bfirst" : ""}"><span class="bg">${who}</span><span class="n">${l.n}</span><span class="t">${highlight(l.text.replace(/\r$/, ""), lang)}</span></div>`;
+  }
+  const p = panel(`Blame de ${path}${rev ? " em " + rev.slice(0, 7) : ""}`, `<div class="blame diff">${html || `<div class="note">Arquivo vazio.</div>`}</div>`);
+  $(".blame", p).onclick = (e) => { const s = e.target.closest("[data-sha]")?.dataset.sha; if (s && !s.startsWith("0000000")) fileHistory(path, s); };
 }
 
 // ---------- preview de imagem (antes × depois) ----------

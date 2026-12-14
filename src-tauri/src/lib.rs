@@ -80,6 +80,14 @@ async fn blob(cwd: String, spec: String) -> Result<tauri::ipc::Response, String>
     .map_err(|e| e.to_string())?
 }
 
+/// Arquivo da pasta de trabalho em bytes (preview da imagem ainda não commitada).
+#[tauri::command]
+async fn read_file(path: String) -> Result<tauri::ipc::Response, String> {
+    tauri::async_runtime::spawn_blocking(move || std::fs::read(&path).map(tauri::ipc::Response::new).map_err(|e| e.to_string()))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 /// GitHub CLI com o login que já existe no PC (lista de repositórios para clonar).
 #[tauri::command]
 async fn gh(args: Vec<String>) -> Result<GitOut, String> {
@@ -268,6 +276,7 @@ pub fn run() {
             git,
             gh,
             blob,
+            read_file,
             repo_state,
             watch,
             open_in,

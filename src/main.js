@@ -748,6 +748,14 @@ async function showDiff() {
   if (!it) return;
   const seq = ++diffSeq;
   const paths = it.orig ? [it.orig, it.path] : [it.path];
+  if (IMG.test(it.path) && it.area !== "conflict") {
+    // stage: HEAD → index; fora do stage: index → arquivo no disco
+    const staged = it.area === "staged", old = it.orig || it.path;
+    const before = it.untracked || it.code === "A" ? null : staged ? `HEAD:${old}` : `:${old}`;
+    const after = it.code === "D" ? null : staged ? `:${it.path}` : "file:" + S.repo + "\\" + norm(it.path);
+    bar.innerHTML = `<span class="path mono" title="${esc(it.path)}">${pathHtml(it.path)}</span>`;
+    return showImages(pane, before, after, it.path, () => seq === diffSeq);
+  }
   let out;
   try {
     out = it.untracked
@@ -941,7 +949,7 @@ const MIME = { svg: "image/svg+xml", jpg: "image/jpeg", ico: "image/x-icon" };
 let blobUrls = [];
 async function showImages(el, before, after, path, current) {
   const ext = path.split(".").pop().toLowerCase(), type = MIME[ext] || "image/" + ext;
-  const load = (spec) => spec && invoke("blob", { cwd: S.repo, spec }).then((b) => new Blob([b], { type })).catch(() => null);
+  const load = (spec) => spec && (spec.startsWith("file:") ? invoke("read_file", { path: spec.slice(5) }) : invoke("blob", { cwd: S.repo, spec })).then((b) => new Blob([b], { type })).catch(() => null);
   const [a, b] = await Promise.all([load(before), load(after)]);
   if (!current()) return;
   blobUrls.forEach(URL.revokeObjectURL);

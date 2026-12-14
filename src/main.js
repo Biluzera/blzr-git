@@ -462,7 +462,9 @@ function renderTop() {
 
 // ---------- abas ----------
 $("#tabs").onclick = (e) => { const b = e.target.closest("button"); if (b) { S.tab = b.dataset.tab; renderTab(); } };
+let renderSeq = 0; // abas que carregam dados: só a renderização mais recente desenha
 function renderTab() {
+  renderSeq++;
   for (const b of $("#tabs").children) b.classList.toggle("on", b.dataset.tab === S.tab);
   if (!S.repo) return renderEmpty();
   if (!S.st) return;
@@ -918,7 +920,9 @@ async function reset(mode, c) {
 // ---------- Branches & Tags ----------
 async function viewBranches() {
   const v = $("#view");
+  const seq = renderSeq;
   const out = await git(["for-each-ref", "--sort=-committerdate", "--format=%(refname)%1f%(upstream:short)%1f%(upstream:track)%1f%(committerdate:unix)%1f%(HEAD)%1f%(subject)", "refs/heads", "refs/remotes", "refs/tags"]);
+  if (seq !== renderSeq) return;
   const refs = out.split("\n").filter(Boolean).map((l) => {
     const [ref, up, track, at, head, subject] = l.split("\x1f");
     return { ref, up, track, at: +at, head: head === "*", subject };
@@ -992,7 +996,7 @@ function branchMenu(e, r) {
 
 async function deleteBranch(r) {
   if (!(await confirmBox("Excluir branch?", r.name, "Excluir"))) return;
-  try { await git(["branch", "-d", r.name]); refresh(); }
+  try { await git(["branch", "-d", r.name]); refresh(true); }
   catch (e) {
     if (await confirmBox("Branch não mergeada", `${e.message}\n\nExcluir mesmo assim? Os commits dela podem se perder.`, "Forçar exclusão")) run("Excluindo", () => git(["branch", "-D", r.name]));
   }
@@ -1016,7 +1020,7 @@ async function createTag(target) {
 async function checkout(target, extra = [], create = false) {
   const args = create ? ["switch", "-c", target, ...extra] : ["switch", ...extra, target];
   if (extra.includes("--detach")) args.splice(0, args.length, "switch", "--detach", target);
-  try { await git(args); setStatus("Checkout " + target + " ✓"); refresh(); }
+  try { await git(args); setStatus("Checkout " + target + " ✓"); refresh(true); }
   catch (e) {
     if (!/overwritten|commit your changes|stash them/i.test(e.message)) return toast(e.message, true);
     const r = await dialog({ title: "Você tem alterações locais", text: `Elas impedem trocar para ${target}.`, buttons: [{ id: "leave", label: "Deixar no stash" }, { id: "bring", label: "Levar para a outra branch" }] });
@@ -1031,7 +1035,9 @@ async function checkout(target, extra = [], create = false) {
 
 // ---------- Stash ----------
 async function viewStash() {
+  const seq = renderSeq;
   const out = await git(["stash", "list", "--format=%gd%x1f%s%x1f%ct"]);
+  if (seq !== renderSeq) return;
   const list = out.split("\n").filter(Boolean).map((l) => { const [ref, msg, at] = l.split("\x1f"); return { ref, msg, at: +at }; });
   $("#view").innerHTML = `<div class="col left"><div class="bar"><button id="newStash" class="primary">Novo stash</button><span class="dim">${list.length} stash(es)</span></div>
       <div class="list" id="stList">${list.map((s, i) => `<div class="item" data-i="${i}"><span class="mono dim">${esc(s.ref)}</span><span class="grow">${esc(s.msg)}</span><span class="when">${ago(s.at)}</span></div>`).join("") || `<div class="empty">Nenhum stash.</div>`}</div></div>
@@ -1059,7 +1065,9 @@ async function viewStash() {
 
 // ---------- Worktrees ----------
 async function viewWorktrees() {
+  const seq = renderSeq;
   const out = await git(["worktree", "list", "--porcelain"]);
+  if (seq !== renderSeq) return;
   const wts = out.trim().split("\n\n").filter(Boolean).map((b) => {
     const w = {};
     for (const l of b.split("\n")) { const [k, ...v] = l.split(" "); w[k] = v.join(" ") || true; }
@@ -1104,7 +1112,7 @@ async function removeWorktree(w) {
     if (!ok) return;
     try { await invoke("remove_links", { paths: links }); } catch (e) { return toast(String(e), true); }
   } else if (!(await confirmBox("Remover worktree?", w.path, "Remover"))) return;
-  try { await git(["worktree", "remove", w.path]); refresh(); toast("Worktree removida"); }
+  try { await git(["worktree", "remove", w.path]); refresh(true); toast("Worktree removida"); }
   catch (e) {
     if (await confirmBox("Worktree com alterações", e.message + "\n\nForçar a remoção? Alterações não commitadas dela serão perdidas.", "Forçar")) run("Removendo worktree", () => git(["worktree", "remove", "--force", w.path]));
   }

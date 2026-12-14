@@ -46,8 +46,8 @@ const saveRepos = () => {
 };
 
 // ---------- git ----------
-async function git(args, { stdin = null, ok = [0], cwd = S.repo, full = false } = {}) {
-  const r = await invoke("git", { cwd, args, stdin });
+async function git(args, { stdin = null, ok = [0], cwd = S.repo, full = false, seqEditor = null } = {}) {
+  const r = await invoke("git", { cwd, args, stdin, seqEditor });
   if (!ok.includes(r.code)) throw new Error((r.stderr || r.stdout).trim() || `git ${args[0]} falhou (${r.code})`);
   return full ? r : r.stdout;
 }
@@ -1238,6 +1238,7 @@ function commitMenu(e, c) {
     { label: "Criar tag aqui…", fn: () => createTag(c.sha) },
     { label: "Checkout (detached)", fn: () => checkout(c.sha, ["--detach"]) },
     "-",
+    { label: "Rebase interativo a partir daqui…", fn: () => interactiveRebase(c) },
     { label: "Cherry-pick na branch atual", fn: () => runUndo("Cherry-pick", () => git(["cherry-pick", c.sha])) },
     { label: "Reverter este commit", fn: () => runUndo("Revert", () => git(["revert", "--no-edit", c.sha])) },
     "-",
@@ -1465,6 +1466,62 @@ async function removeWorktree(w) {
     if (await confirmBox("Worktree com alterações", e.message + "\n\nForçar a remoção? Alterações não commitadas dela serão perdidas.", "Forçar")) run("Removendo worktree", () => git(["worktree", "remove", "--force", w.path]));
   }
   if (norm(w.path) === S.repo) removeRepo(S.repo);
+}
+
+// ---------- rebase interativo visual ----------
+const RB_ACTS = { pick: "Manter", reword: "Editar mensagem", squash: "Juntar com o de cima", fixup: "Juntar (descartar a mensagem)", drop: "Descartar" };
+async function interactiveRebase(c) {
+  const root = !c.parents.length;
+  const out = await git(["log", "--reverse", "--format=%H%x1f%P%x1f%an%x1f%at%x1f%s%x1f%B%x1e", root ? "HEAD" : `${c.sha}^..HEAD`]);
+  const rows = out.split("\x1e").map((r) => r.replace(/^\n/, "")).filter(Boolean).map((r) => {
+    const [sha, parents, author, at, subject, body] = r.split("\x1f");
+    return { sha, merge: parents.split(" ").length > 1, author, at: +at, subject, msg: body.trim(), act: "pick" };
+  });
+  if (!rows.some((r) => r.sha === c.sha)) return toast("Esse commit não está na branch atual.", true);
+  if (rows.some((r) => r.merge)) return toast("Há commits de merge no intervalo: o rebase interativo daqui não refaz merges.", true);
+  const pend = new Set(S.pending.map((p) => p.sha));
+  const pushed = rows.filter((r) => !pend.has(r.sha)).length;
+  const p = panel(`Rebase interativo de ${S.st.head} (${rows.length} commits)`, `<p class="note">De cima (mais antigo) para baixo (mais novo). Arraste pelo ⋮⋮ para reordenar.${pushed ? ` <b class="warnt">${pushed} desses commits já estão no remoto: depois vai ser preciso push forçado.</b>` : ""}</p>
+    <div class="plist" id="rbList"></div>
+    <div class="btns pfoot"><span class="dim">Alterações não commitadas são guardadas e voltam no fim (--autostash).</span><span class="spacer"></span><button id="rbGo" class="primary">Executar rebase</button></div>`);
+  const list = $("#rbList", p);
+  const draw = () => {
+    list.innerHTML = rows.map((r, i) => `<div class="prow rb-row ${r.act}" draggable="true" data-i="${i}">
+      <div class="cl1"><span class="grip" title="Arrastar">⋮⋮</span>
+        <select data-a="${i}">${Object.entries(RB_ACTS).map(([k, l]) => `<option value="${k}" ${r.act === k ? "selected" : ""} ${i === 0 && (k === "squash" || k === "fixup") ? "disabled" : ""}>${l}</option>`).join("")}</select>
+        <span class="mono dim">${r.sha.slice(0, 7)}</span><span class="cmsg">${esc(r.subject)}</span><span class="when">${esc(r.author)} · ${ago(r.at)}</span></div>
+      ${r.act === "reword" ? `<textarea data-m="${i}" spellcheck="false">${esc(r.msg)}</textarea>` : ""}</div>`).join("");
+  };
+  draw();
+  list.onchange = (e) => { const i = e.target.dataset.a; if (i != null) { rows[i].act = e.target.value; draw(); } };
+  list.oninput = (e) => { const i = e.target.dataset.m; if (i != null) rows[i].msg = e.target.value; };
+  let from = null;
+  list.ondragstart = (e) => { from = +e.target.closest("[data-i]")?.dataset.i; };
+  list.ondragover = (e) => { if (from != null) e.preventDefault(); };
+  list.ondrop = (e) => {
+    const to = +e.target.closest("[data-i]")?.dataset.i;
+    if (from == null || isNaN(to) || to === from) return;
+    e.preventDefault();
+    rows.splice(to, 0, rows.splice(from, 1)[0]);
+    if (rows[0].act === "squash" || rows[0].act === "fixup") rows[0].act = "pick";
+    from = null; draw();
+  };
+  $("#rbGo", p).onclick = async () => {
+    const keep = rows.filter((r) => r.act !== "drop");
+    if (!keep.length) return toast("Não dá para descartar todos os commits.", true);
+    if (keep[0].act === "squash" || keep[0].act === "fixup") return toast("O primeiro commit que fica não pode ser juntado com um anterior.", true);
+    const gd = norm((await git(["rev-parse", "--absolute-git-dir"])).trim()).replace(/\\/g, "/");
+    const todo = [];
+    for (const [i, r] of rows.entries()) {
+      if (r.act === "reword") {
+        await invoke("write_file", { path: `${gd}/blzr-msg-${i}`, content: r.msg + "\n" });
+        todo.push(`pick ${r.sha}`, `exec git commit --amend --allow-empty -F '${gd}/blzr-msg-${i}'`);
+      } else todo.push(`${r.act} ${r.sha}`);
+    }
+    await invoke("write_file", { path: `${gd}/blzr-todo`, content: todo.join("\n") + "\n" });
+    p.close();
+    runUndo("Rebase interativo", () => git(["rebase", "-i", "--autostash", root ? "--root" : `${c.sha}^`], { seqEditor: `cp '${gd}/blzr-todo'` }));
+  };
 }
 
 // ---------- desfazer qualquer operação: reflog do HEAD ----------

@@ -26,7 +26,7 @@ fn cmd(program: &str) -> Command {
     c
 }
 
-fn run_git(cwd: &str, args: &[String], stdin: Option<&str>) -> Result<GitOut, String> {
+fn run_git(cwd: &str, args: &[String], stdin: Option<&str>, seq_editor: Option<&str>) -> Result<GitOut, String> {
     if !Path::new(cwd).is_dir() {
         return Err(format!("Pasta não existe: {cwd}"));
     }
@@ -37,7 +37,8 @@ fn run_git(cwd: &str, args: &[String], stdin: Option<&str>) -> Result<GitOut, St
         .args(args)
         // nunca abrir editor (o core.editor do usuário é o VS Code --wait) nem prompt de terminal
         .env("GIT_EDITOR", "true")
-        .env("GIT_SEQUENCE_EDITOR", "true")
+        // o rebase interativo do app troca o "true" por um comando que copia o roteiro montado na tela
+        .env("GIT_SEQUENCE_EDITOR", seq_editor.unwrap_or("true"))
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
@@ -55,8 +56,8 @@ fn run_git(cwd: &str, args: &[String], stdin: Option<&str>) -> Result<GitOut, St
 }
 
 #[tauri::command]
-async fn git(cwd: String, args: Vec<String>, stdin: Option<String>) -> Result<GitOut, String> {
-    tauri::async_runtime::spawn_blocking(move || run_git(&cwd, &args, stdin.as_deref()))
+async fn git(cwd: String, args: Vec<String>, stdin: Option<String>, seq_editor: Option<String>) -> Result<GitOut, String> {
+    tauri::async_runtime::spawn_blocking(move || run_git(&cwd, &args, stdin.as_deref(), seq_editor.as_deref()))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -125,7 +126,7 @@ async fn gh(args: Vec<String>, cwd: Option<String>) -> Result<GitOut, String> {
 #[tauri::command]
 async fn repo_state(cwd: String) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let out = run_git(&cwd, &["rev-parse".into(), "--absolute-git-dir".into()], None)?;
+        let out = run_git(&cwd, &["rev-parse".into(), "--absolute-git-dir".into()], None, None)?;
         if out.code != 0 {
             return Err(out.stderr);
         }

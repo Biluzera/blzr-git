@@ -263,3 +263,11 @@ button.loading::before { content: ""; position: absolute; left: 9px; top: 50%; w
 .toast button { margin-left: 8px; }
 .pbody > .note { padding: 10px 14px; margin: 0; }
 .prow.rf .cl1 .when { margin-left: auto; }
+/* rebase interativo */
+.rb-row .grip { cursor: grab; color: var(--dim); padding: 0 2px; }
+.rb-row select { padding: 2px 6px; font-size: 12px; }
+.rb-row textarea { margin: 4px 0 2px 26px; min-height: 60px; font: 12px var(--mono); resize: vertical; }
+.rb-row.drop .cmsg { text-decoration: line-through; color: var(--dim); }
+.rb-row.squash, .rb-row.fixup { padding-left: 26px; }
+.pfoot { padding: 10px 14px; border-top: 1px solid var(--line); margin: 0; align-items: center; }
+.warnt { color: var(--warn); }

@@ -786,7 +786,7 @@ async function showDiff() {
 }
 
 // ---------- Histórico ----------
-const LOG_FMT = "%H%x1f%P%x1f%an%x1f%at%x1f%D%x1f%s%x1e";
+const LOG_FMT = "%H%x1f%P%x1f%an%x1f%at%x1f%D%x1f%ae%x1f%s%x1e";
 const PAGE = 400;
 let logLoading = false;
 
@@ -799,8 +799,8 @@ async function loadLog() {
     if (S.logQuery) args.push("-i", `--grep=${S.logQuery}`);
     const out = await git(args, { ok: [0, 128] }); // 128 = repo sem commits
     const rows = out.split("\x1e").map((r) => r.replace(/^\n/, "")).filter(Boolean).map((r) => {
-      const [sha, parents, author, at, refs, subject] = r.split("\x1f");
-      return { sha, parents: parents ? parents.split(" ") : [], author, at: +at, refs, subject };
+      const [sha, parents, author, at, refs, email, subject] = r.split("\x1f");
+      return { sha, parents: parents ? parents.split(" ") : [], author, at: +at, refs, email, subject };
     });
     if (!S.log.length) S.lanes = [];
     if (!S.logQuery) for (const c of rows) layoutLane(c);
@@ -879,9 +879,12 @@ function drawLog() {
     if (p === "undo") undoCommit(S.pending[0]);
   };
   if (!S.log.length) { list.innerHTML = `<div class="empty">Sem commits.</div>`; return; }
-  const row = (c) => `${graphSvg(c, 28)}${pend.has(c.sha) ? `<span class="ref pend" title="Ainda não enviado ao remoto">↑ não enviado</span>` : ""}${refChips(c.refs)}<span class="cmsg">${esc(c.subject)}</span><span class="when">${esc(c.author)} · ${ago(c.at)}</span>`;
+  const row = (c) => `${graphSvg(c, LOG_H)}<div class="cbody">
+      <div class="cl1">${pend.has(c.sha) ? `<span class="ref pend" title="Ainda não enviado ao remoto">↑ não enviado</span>` : ""}${refChips(c.refs)}<span class="cmsg">${esc(c.subject)}</span></div>
+      <div class="cfoot">${avatar(c)}<b>${esc(c.author)}</b> · ${ago(c.at)} · ${fmtDate(c.at)}</div></div>`;
   row.cls = (c) => (S.commit?.sha === c.sha ? "on" : pend.has(c.sha) ? "pending" : "");
-  vlist(list, S.log, 28, row, () => { if (!S.logDone && !logLoading) loadLog().then(drawLog); });
+  resolveAvatars(S.log);
+  vlist(list, S.log, LOG_H, row, () => { if (!S.logDone && !logLoading) loadLog().then(drawLog); });
 }
 
 async function showCommit(c) {
@@ -901,17 +904,98 @@ async function showCommit(c) {
   }
   pane.innerHTML = `<div class="detail"><h3>${esc(c.subject)}</h3><pre>${esc(msg.trim().split("\n").slice(1).join("\n").trim())}</pre>
       <div class="dim">${esc(who)} · ${esc(when)} · <span class="mono" style="cursor:pointer" id="copySha" title="Copiar">${c.sha.slice(0, 10)}</span>${c.parents.length > 1 ? " · merge" : ""}</div></div>
-    <div class="split-v"><div class="files-mini">${fl.map((f, i) => `<div class="vrow" data-f="${i}"><span class="st st-${f.s}">${f.s}</span><span class="path">${pathHtml(f.path)}</span></div>`).join("")}</div>
-    <div class="diff" id="cDiff"><div class="note">${fl.length} arquivo(s). Clique em um para ver o diff.</div></div></div>`;
+    <div class="split-v"><div class="files-mini" tabindex="0" title="↑ ↓ para navegar">${fl.map((f, i) => `<div class="vrow" data-f="${i}"><span class="st st-${f.s}">${f.s}</span><span class="path">${pathHtml(f.path)}</span></div>`).join("")}</div>
+    <div class="diff" id="cDiff"><div class="note">Nenhum arquivo neste commit.</div></div></div>`;
   $("#copySha").onclick = () => { navigator.clipboard.writeText(c.sha); toast("SHA copiado"); };
-  $(".files-mini", pane).onclick = async (e) => {
-    const r = e.target.closest("[data-f]"); if (!r) return;
-    pane.querySelectorAll(".files-mini .on").forEach((x) => x.classList.remove("on")); r.classList.add("on");
-    const f = fl[r.dataset.f];
+  const box = $(".files-mini", pane);
+  let seq = 0;
+  const pick = async (i) => {
+    const r = box.querySelector(`[data-f="${i}"]`); if (!r) return;
+    box.querySelectorAll(".on").forEach((x) => x.classList.remove("on")); r.classList.add("on");
+    r.scrollIntoView({ block: "nearest" });
+    box.dataset.cur = i;
+    const f = fl[i], my = ++seq, el = $("#cDiff");
+    if (IMG.test(f.path)) {
+      // antes: o arquivo no pai (com o nome antigo se foi renomeado); depois: no commit
+      const before = f.s !== "A" && c.parents[0] ? `${c.parents[0]}:${f.orig || f.path}` : null;
+      const after = f.s !== "D" ? `${c.sha}:${f.path}` : null;
+      return showImages(el, before, after, f.path, () => my === seq);
+    }
     const out = await git(["diff", "--no-ext-diff", "-M", parent, c.sha, "--", ...(f.orig ? [f.orig, f.path] : [f.path])]);
+    if (my !== seq || S.commit !== c) return;
     S.lineSel.clear();
-    renderDiff($("#cDiff"), parseDiff(out), { path: f.path });
+    renderDiff(el, parseDiff(out), { path: f.path });
   };
+  box.onclick = (e) => { const r = e.target.closest("[data-f]"); if (r) pick(+r.dataset.f); };
+  box.onkeydown = (e) => {
+    const d = { ArrowDown: 1, ArrowUp: -1 }[e.key]; if (!d) return;
+    e.preventDefault();
+    pick(Math.max(0, Math.min(fl.length - 1, +(box.dataset.cur ?? -1) + d)));
+  };
+  if (fl.length) pick(0);
+}
+
+// ---------- preview de imagem (antes × depois) ----------
+const IMG = /\.(png|jpe?g|gif|webp|bmp|ico|svg|avif)$/i;
+const MIME = { svg: "image/svg+xml", jpg: "image/jpeg", ico: "image/x-icon" };
+let blobUrls = [];
+async function showImages(el, before, after, path, current) {
+  const ext = path.split(".").pop().toLowerCase(), type = MIME[ext] || "image/" + ext;
+  const load = (spec) => spec && invoke("blob", { cwd: S.repo, spec }).then((b) => new Blob([b], { type })).catch(() => null);
+  const [a, b] = await Promise.all([load(before), load(after)]);
+  if (!current()) return;
+  blobUrls.forEach(URL.revokeObjectURL);
+  blobUrls = [];
+  const kb = (n) => (n < 1024 ? n + " B" : (n / 1024).toFixed(1) + " KB");
+  const card = (blob, cls, label) => {
+    if (!blob) return "";
+    const u = URL.createObjectURL(blob); blobUrls.push(u);
+    return `<figure class="imgc ${cls}"><figcaption>${label} · ${kb(blob.size)} · <span class="dim dims">…</span></figcaption><div class="chk"><img src="${u}" alt=""></div></figure>`;
+  };
+  el.innerHTML = `<div class="imgcmp">${a && b ? card(a, "old", "Antes") + card(b, "new", "Depois") : a ? card(a, "old", "Removida") : b ? card(b, "new", "Adicionada") : `<div class="note">Não foi possível ler a imagem.</div>`}</div>`;
+  el.querySelectorAll("img").forEach((img) => (img.onload = () => (img.closest("figure").querySelector(".dims").textContent = `${img.naturalWidth}×${img.naturalHeight}`)));
+}
+
+// ---------- autor: foto do GitHub ----------
+const LOG_H = 44;
+const fmtDate = (ts) => { const d = new Date(ts * 1000), p = (n) => String(n).padStart(2, "0"); return `${p(d.getDate())}/${p(d.getMonth() + 1)}/${String(d.getFullYear()).slice(2)} ${p(d.getHours())}:${p(d.getMinutes())}`; };
+const AV = JSON.parse(localStorage.avatars || "{}"); // e-mail → url ("" = sem foto)
+function avatar(c) {
+  const u = AV[c.email.toLowerCase()];
+  if (u) return `<img class="av" src="${esc(u)}" alt="" loading="lazy">`;
+  let h = 0; for (const ch of c.author) h = (h * 31 + ch.charCodeAt(0)) | 0;
+  return `<span class="av" style="background:${LANE_COLORS[Math.abs(h) % 8]}">${esc((c.author.trim()[0] || "?").toUpperCase())}</span>`;
+}
+let avBusy = false;
+const avTried = new Set();
+async function resolveAvatars(log) {
+  if (avBusy) return;
+  const todo = new Map();
+  for (const c of log) { const e = c.email.toLowerCase(); if (!(e in AV) && !avTried.has(e) && !todo.has(e)) todo.set(e, c.sha); }
+  if (!todo.size) return;
+  avBusy = true;
+  let slug;
+  try {
+    for (const [e, sha] of todo) {
+      avTried.add(e);
+      const id = e.match(/^(\d+)\+[^@]+@users\.noreply\.github\.com$/)?.[1];
+      const login = !id && e.match(/^([^@+]+)@users\.noreply\.github\.com$/)?.[1];
+      if (id) AV[e] = `https://avatars.githubusercontent.com/u/${id}?s=40`;
+      else if (login) AV[e] = `https://github.com/${login}.png?size=40`;
+      else {
+        // e-mail comum: o GitHub diz de quem é o commit (uma consulta por autor, guardada para sempre)
+        slug ??= ghSlug(await git(["remote", "get-url", "origin"]).catch(() => "")) || "";
+        if (!slug) continue;
+        const r = await invoke("gh", { args: ["api", `repos/${slug}/commits/${sha}`, "--jq", '.author.avatar_url // ""'] }).catch(() => null);
+        if (!r || r.code) continue; // sem gh/sem rede: tenta de novo na próxima abertura
+        AV[e] = r.stdout.trim() ? r.stdout.trim() + "&s=40" : "";
+      }
+    }
+  } finally {
+    avBusy = false;
+    localStorage.avatars = JSON.stringify(AV);
+  }
+  drawLog();
 }
 
 function commitMenu(e, c) {

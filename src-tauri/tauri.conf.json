@@ -17,7 +17,7 @@
               },
     "app":  {
                 "security":  {
-                                 "csp":  "default-src \u0027self\u0027; style-src \u0027self\u0027 \u0027unsafe-inline\u0027; img-src \u0027self\u0027 data:"
+                                 "csp":  "default-src \u0027self\u0027; style-src \u0027self\u0027 \u0027unsafe-inline\u0027; img-src \u0027self\u0027 data: blob: https://avatars.githubusercontent.com https://github.com"
                              },
                 "withGlobalTauri":  true,
                 "windows":  [

@@ -61,6 +61,25 @@ async fn git(cwd: String, args: Vec<String>, stdin: Option<String>) -> Result<Gi
         .map_err(|e| e.to_string())?
 }
 
+/// Conteúdo de um blob em bytes (preview de imagens). Chega no JS como ArrayBuffer, sem passar por texto.
+#[tauri::command]
+async fn blob(cwd: String, spec: String) -> Result<tauri::ipc::Response, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let out = cmd("git")
+            .current_dir(&cwd)
+            .args(["--no-optional-locks", "cat-file", "blob", &spec])
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("git não encontrado: {e}"))?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        }
+        Ok(tauri::ipc::Response::new(out.stdout))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 /// GitHub CLI com o login que já existe no PC (lista de repositórios para clonar).
 #[tauri::command]
 async fn gh(args: Vec<String>) -> Result<GitOut, String> {
@@ -248,6 +267,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             git,
             gh,
+            blob,
             repo_state,
             watch,
             open_in,

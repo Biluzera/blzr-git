@@ -1,0 +1,944 @@
+import { parseDiff, partialPatch } from "./patch.js";
+const T = window.__TAURI__;
+const invoke = T.core.invoke;
+const $ = (s, el = document) => el.querySelector(s);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+const norm = (p) => p.replace(/\//g, "\\").replace(/\\$/, "");
+const base = (p) => norm(p).split("\\").pop();
+const EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+const DIFF_LIMIT = 4000; // linhas renderizadas antes do "mostrar tudo"
+
+const S = {
+  repos: JSON.parse(localStorage.repos || "[]"),
+  repo: localStorage.repo || null,
+  tab: "changes",
+  st: null, // status parseado
+  state: "", // merge/rebase/...
+  sel: null, // arquivo selecionado em Alterações
+  diff: null, // diff atual parseado
+  lineSel: new Set(),
+  log: [], logDone: false, logAll: false, logQuery: "", lanes: [], commit: null,
+  remotes: [],
+};
+const saveRepos = () => { localStorage.repos = JSON.stringify(S.repos); localStorage.repo = S.repo || ""; };
+
+// ---------- git ----------
+async function git(args, { stdin = null, ok = [0], cwd = S.repo } = {}) {
+  const r = await invoke("git", { cwd, args, stdin });
+  if (!ok.includes(r.code)) throw new Error((r.stderr || r.stdout).trim() || `git ${args[0]} falhou (${r.code})`);
+  return r.stdout;
+}
+
+let busy = 0;
+async function run(label, fn) {
+  busy++;
+  setStatus(label + "…", true);
+  try {
+    await fn();
+    setStatus(label + " ✓");
+    return true;
+  } catch (e) {
+    toast(String(e.message || e), true);
+    setStatus(label + " falhou");
+    return false;
+  } finally {
+    busy--;
+    refresh(true);
+  }
+}
+
+// ---------- UI helpers ----------
+function setStatus(t, spin = false) { const s = $("#status"); s.textContent = t; s.classList.toggle("busy", spin && busy > 0); }
+function toast(msg, err = false) {
+  const el = document.createElement("div");
+  el.className = "toast" + (err ? " err" : "");
+  el.textContent = msg;
+  el.onclick = () => el.remove();
+  $("#toasts").append(el);
+  setTimeout(() => el.remove(), err ? 12000 : 4000);
+}
+
+function dialog({ title, text = "", fields = [], buttons = [{ id: "ok", label: "OK" }], danger = false }) {
+  return new Promise((resolve) => {
+    const m = $("#modal");
+    m.innerHTML = `<form class="dlg"><h3>${esc(title)}</h3>${text ? `<p>${esc(text)}</p>` : ""}
+      ${fields.map((f) => f.type === "check"
+        ? `<label class="chk"><input type="checkbox" name="${f.name}" ${f.value ? "checked" : ""}> ${esc(f.label)}</label>`
+        : `<label>${esc(f.label)}<input name="${f.name}" value="${esc(f.value)}" placeholder="${esc(f.ph)}" spellcheck="false"></label>`).join("")}
+      <div class="btns"><button type="button" data-b="">Cancelar</button>
+      ${buttons.map((b, i) => `<button type="${i === buttons.length - 1 ? "submit" : "button"}" data-b="${b.id}" class="${i === buttons.length - 1 ? (danger ? "danger" : "primary") : ""}">${esc(b.label)}</button>`).join("")}</div></form>`;
+    m.hidden = false;
+    const form = $("form", m);
+    (form.querySelector("input") || form.querySelector("[type=submit]")).focus();
+    const done = (id) => {
+      const v = { _b: id };
+      for (const f of fields) { const i = form.elements[f.name]; v[f.name] = f.type === "check" ? i.checked : i.value.trim(); }
+      m.hidden = true; m.innerHTML = ""; document.removeEventListener("keydown", onKey, true);
+      resolve(id ? v : null);
+    };
+    const onKey = (e) => { if (e.key === "Escape") { e.stopPropagation(); done(""); } };
+    document.addEventListener("keydown", onKey, true);
+    form.onsubmit = (e) => { e.preventDefault(); done(buttons[buttons.length - 1].id); };
+    form.onclick = (e) => { const b = e.target.closest("button[type=button]"); if (b) done(b.dataset.b); };
+  });
+}
+const confirmBox = async (title, text, label = "Confirmar", danger = true) => !!(await dialog({ title, text, buttons: [{ id: "ok", label }], danger }));
+async function ask(title, label, value = "", ph = "") { const r = await dialog({ title, fields: [{ name: "v", label, value, ph }] }); return r && r.v ? r.v : null; }
+
+function menu(e, items) {
+  e.preventDefault(); e.stopPropagation();
+  items = items.filter(Boolean);
+  const m = $("#menu");
+  m.innerHTML = items.map((it, i) => (it === "-" ? "<hr>" : `<div class="mi ${it.danger ? "danger" : ""}" data-i="${i}">${esc(it.label)}</div>`)).join("");
+  m.hidden = false;
+  const r = m.getBoundingClientRect();
+  m.style.left = Math.min(e.clientX, innerWidth - r.width - 6) + "px";
+  m.style.top = Math.min(e.clientY, innerHeight - r.height - 6) + "px";
+  m.onclick = (ev) => { const i = ev.target.dataset.i; if (i != null) { m.hidden = true; items[i].fn(); } };
+}
+document.addEventListener("mousedown", (e) => { if (!$("#menu").contains(e.target)) $("#menu").hidden = true; });
+
+// lista virtual: só desenha as linhas visíveis (históricos e status gigantes)
+function vlist(el, items, h, row, onEnd) {
+  const top = el.scrollTop;
+  el.innerHTML = `<div class="vpad" style="height:${items.length * h}px"></div>`;
+  const pad = el.firstChild;
+  const draw = () => {
+    const a = Math.max(0, Math.floor(el.scrollTop / h) - 10);
+    const b = Math.min(items.length, a + Math.ceil(el.clientHeight / h) + 20);
+    let html = "";
+    for (let i = a; i < b; i++) html += `<div class="vrow ${row.cls?.(items[i]) || ""}" style="top:${i * h}px;height:${h}px" data-i="${i}">${row(items[i], i)}</div>`;
+    pad.innerHTML = html;
+    if (onEnd && b >= items.length - 5) onEnd();
+  };
+  el.onscroll = draw;
+  el.scrollTop = top;
+  draw();
+}
+
+const ago = (ts) => {
+  const s = Date.now() / 1000 - ts;
+  if (s < 60) return "agora";
+  for (const [n, u] of [[31536000, "a"], [2592000, "mês"], [86400, "d"], [3600, "h"], [60, "min"]]) if (s >= n) return `${Math.floor(s / n)} ${u}`;
+};
+
+function pathHtml(p) {
+  const i = p.lastIndexOf("/");
+  return i < 0 ? esc(p) : `<span class="d">${esc(p.slice(0, i + 1))}</span>${esc(p.slice(i + 1))}`;
+}
+
+// ---------- repos ----------
+function renderRepos() {
+  const q = $("#repoFilter").value.toLowerCase();
+  $("#repoList").innerHTML = S.repos
+    .filter((r) => r.toLowerCase().includes(q))
+    .map((r) => `<div class="repo ${r === S.repo ? "on" : ""}" data-r="${esc(r)}">${esc(base(r))}<small>${r === S.repo && S.st ? "⎇ " + esc(S.st.head) : esc(r)}</small></div>`)
+    .join("");
+}
+$("#repoFilter").oninput = renderRepos;
+$("#repoList").onclick = (e) => { const r = e.target.closest(".repo"); if (r) openRepo(r.dataset.r); };
+$("#repoList").oncontextmenu = (e) => {
+  const r = e.target.closest(".repo")?.dataset.r;
+  if (!r) return;
+  menu(e, [
+    { label: "Abrir no VS Code", fn: () => invoke("open_in", { app: "code", path: r }).catch(toast) },
+    { label: "Abrir no Explorer", fn: () => T.opener.openPath(r) },
+    { label: "Abrir terminal aqui", fn: () => invoke("open_in", { app: "terminal", path: r }).catch(toast) },
+    "-",
+    { label: "Remover da lista", danger: true, fn: () => { S.repos = S.repos.filter((x) => x !== r); if (S.repo === r) S.repo = S.repos[0] || null; saveRepos(); openRepo(S.repo); } },
+  ]);
+};
+
+async function addRepo(dir) {
+  dir = norm(dir);
+  let top;
+  try { top = norm((await git(["rev-parse", "--show-toplevel"], { cwd: dir })).trim()); }
+  catch {
+    if (!(await confirmBox("Não é um repositório", `${dir}\n\nCriar um repositório git aqui (git init)?`, "git init", false))) return;
+    await git(["init"], { cwd: dir });
+    top = dir;
+  }
+  if (!S.repos.includes(top)) S.repos.push(top);
+  S.repos.sort((a, b) => base(a).localeCompare(base(b)));
+  openRepo(top);
+}
+$("#addRepo").onclick = async () => { const d = await T.dialog.open({ directory: true, title: "Escolha o repositório" }); if (d) addRepo(d); };
+$("#scanRepos").onclick = async () => {
+  const d = await T.dialog.open({ directory: true, title: "Pasta com vários repositórios" });
+  if (!d) return;
+  const found = await invoke("find_repos", { root: d });
+  const n = found.map(norm).filter((r) => !S.repos.includes(r));
+  S.repos.push(...n);
+  S.repos.sort((a, b) => base(a).localeCompare(base(b)));
+  saveRepos(); renderRepos();
+  toast(`${n.length} repositório(s) adicionado(s)`);
+  if (!S.repo && S.repos.length) openRepo(S.repos[0]);
+};
+$("#cloneRepo").onclick = async () => {
+  const r = await dialog({ title: "Clonar repositório", fields: [{ name: "url", label: "URL", ph: "https://github.com/dono/repo.git" }], buttons: [{ id: "ok", label: "Escolher pasta e clonar" }] });
+  if (!r?.url) return;
+  const parent = await T.dialog.open({ directory: true, title: "Clonar dentro de qual pasta?" });
+  if (!parent) return;
+  const name = r.url.replace(/\.git\/?$/, "").split(/[/:]/).pop();
+  await run("Clonando " + name, () => git(["clone", "--", r.url, name], { cwd: parent }));
+  addRepo(norm(parent) + "\\" + name);
+};
+
+async function openRepo(r) {
+  S.repo = r; S.st = null; S.sel = null; S.diff = null; S.log = []; S.logDone = false; S.commit = null;
+  saveRepos();
+  $("#repoTitle").textContent = r ? base(r) : "";
+  if (!r) { renderRepos(); renderEmpty(); return; }
+  invoke("watch", { path: r }).catch((e) => toast("Watcher: " + e, true));
+  S.remotes = (await git(["remote"]).catch(() => "")).split("\n").filter(Boolean);
+  await refresh(true);
+}
+
+function renderEmpty() {
+  $("#view").innerHTML = `<div class="empty grow"><p>Nenhum repositório aberto.</p>
+    <button onclick="document.getElementById('addRepo').click()">Adicionar repositório</button>
+    <button onclick="document.getElementById('scanRepos').click()">Adicionar pasta (ex.: D:\\GitHub)</button></div>`;
+  $("#branchBtn").textContent = ""; $("#changeCount").textContent = ""; $("#banner").hidden = true;
+}
+
+// ---------- status ----------
+function parseStatus(out) {
+  const st = { head: "", oid: "", upstream: "", ahead: 0, behind: 0, files: [] };
+  const parts = out.split("\0");
+  for (let i = 0; i < parts.length; i++) {
+    const p = parts[i];
+    if (!p) continue;
+    if (p.startsWith("# ")) {
+      const [k, ...v] = p.slice(2).split(" ");
+      if (k === "branch.head") st.head = v.join(" ");
+      else if (k === "branch.oid") st.oid = v[0];
+      else if (k === "branch.upstream") st.upstream = v.join(" ");
+      else if (k === "branch.ab") { st.ahead = +v[0]; st.behind = -v[1]; }
+      continue;
+    }
+    const f = p.split(" ");
+    if (p[0] === "1") st.files.push({ xy: f[1], path: f.slice(8).join(" ") });
+    else if (p[0] === "2") st.files.push({ xy: f[1], path: f.slice(9).join(" "), orig: parts[++i] });
+    else if (p[0] === "u") st.files.push({ xy: f[1], path: f.slice(10).join(" "), conflict: true });
+    else if (p[0] === "?") st.files.push({ xy: "??", path: p.slice(2), untracked: true });
+  }
+  return st;
+}
+
+// full=false (watcher/foco): só redesenha abas que mostram arquivos; as outras só após uma ação
+let refreshing = null, again = null;
+async function refresh(full = false) {
+  if (!S.repo) return;
+  if (refreshing) { again = again || full; return refreshing; }
+  refreshing = (async () => {
+    const t0 = performance.now();
+    try {
+      const [out, state] = await Promise.all([
+        git(["status", "--porcelain=v2", "-z", "--branch", "--untracked-files=all"]),
+        invoke("repo_state", { cwd: S.repo }),
+      ]);
+      const prevOid = S.st?.oid;
+      S.st = parseStatus(out);
+      S.state = state;
+      const ms = performance.now() - t0;
+      if (ms > 800 && !localStorage["warned:" + S.repo]) {
+        localStorage["warned:" + S.repo] = 1;
+        toast(`Status levou ${Math.round(ms)} ms. Use ⋯ › Otimizar repositório.`);
+      }
+      renderTop();
+      if (S.tab === "history" && prevOid && prevOid !== S.st.oid) { S.log = []; S.logDone = false; }
+      if (full || S.tab === "changes" || S.tab === "history") renderTab();
+    } catch (e) {
+      $("#view").innerHTML = `<div class="empty grow">${esc(e.message || e)}</div>`;
+    }
+  })();
+  await refreshing;
+  refreshing = null;
+  if (again !== null) { const f = again; again = null; refresh(f); }
+}
+
+function renderTop() {
+  const st = S.st;
+  $("#branchBtn").textContent = "⎇ " + (st.head === "(detached)" ? st.oid.slice(0, 8) + " (detached)" : st.head);
+  $("#pullBtn").textContent = "Pull" + (st.behind ? ` ↓${st.behind}` : "");
+  $("#pushBtn").textContent = st.upstream ? "Push" + (st.ahead ? ` ↑${st.ahead}` : "") : "Publicar branch";
+  $("#changeCount").textContent = st.files.length || "";
+  renderRepos();
+  const b = $("#banner");
+  if (S.state) {
+    const conflicts = st.files.filter((f) => f.conflict).length;
+    b.className = "";
+    b.innerHTML = `<b>${S.state} em andamento</b><span>${conflicts ? `${conflicts} conflito(s) para resolver` : "sem conflitos — pode continuar"}</span><span class="spacer"></span>
+      <button id="bAbort">Abortar</button><button id="bCont" class="primary" ${conflicts ? "disabled" : ""}>Continuar</button>`;
+    b.hidden = false;
+    $("#bAbort").onclick = async () => { if (await confirmBox(`Abortar ${S.state}?`, "Volta ao estado anterior.")) run("Abortando", () => git([S.state, "--abort"])); };
+    $("#bCont").onclick = () => run("Continuando", () => git(S.state === "merge" ? ["commit", "--no-edit"] : [S.state, "--continue"]));
+  } else if (!b.classList.contains("info")) b.hidden = true;
+}
+
+// ---------- abas ----------
+$("#tabs").onclick = (e) => { const b = e.target.closest("button"); if (b) { S.tab = b.dataset.tab; renderTab(); } };
+function renderTab() {
+  for (const b of $("#tabs").children) b.classList.toggle("on", b.dataset.tab === S.tab);
+  if (!S.repo) return renderEmpty();
+  if (!S.st) return;
+  ({ changes: viewChanges, history: viewHistory, branches: viewBranches, stash: viewStash, worktrees: viewWorktrees })[S.tab]();
+}
+
+// ---------- Alterações ----------
+function fileItems() {
+  const f = S.st.files, items = [];
+  const conflicts = f.filter((x) => x.conflict);
+  const staged = f.filter((x) => !x.conflict && !x.untracked && x.xy[0] !== ".");
+  const unstaged = f.filter((x) => !x.conflict && (x.untracked || x.xy[1] !== "."));
+  const group = (label, list, area, act) => {
+    if (!list.length) return;
+    items.push({ h: true, label, n: list.length, area, act });
+    for (const x of list) items.push({ ...x, area, code: area === "staged" ? x.xy[0] : x.untracked ? "?" : area === "conflict" ? "U" : x.xy[1] });
+  };
+  group("Conflitos", conflicts, "conflict");
+  group("Em stage", staged, "staged", "Tirar tudo");
+  group("Alterações", unstaged, "unstaged", "Stage tudo");
+  return items;
+}
+
+function viewChanges() {
+  const v = $("#view");
+  if (!$("#fileList", v)) {
+    v.innerHTML = `<div class="col left">
+        <div id="fileList" class="vlist"></div>
+        <form id="commitBox">
+          <input id="cSum" placeholder="Resumo do commit (obrigatório)" spellcheck="false" />
+          <textarea id="cDesc" placeholder="Descrição" spellcheck="false"></textarea>
+          <label class="row dim"><input type="checkbox" id="cAmend" /> Amend (alterar o último commit)</label>
+          <div class="row"><button type="submit" class="primary" id="cBtn">Commit</button><button type="button" id="cPush">Commit &amp; Push</button></div>
+        </form>
+      </div>
+      <div class="col grow"><div class="bar" id="diffBar"></div><div class="diff" id="diffPane"></div></div>`;
+    const sum = $("#cSum"), desc = $("#cDesc");
+    sum.value = localStorage["msg:" + S.repo] || "";
+    sum.oninput = () => (localStorage["msg:" + S.repo] = sum.value);
+    $("#commitBox").onsubmit = (e) => { e.preventDefault(); commit(false); };
+    $("#cPush").onclick = () => commit(true);
+    desc.onkeydown = sum.onkeydown = (e) => { if (e.key === "Enter" && e.ctrlKey) commit(false); };
+    $("#cAmend").onchange = async (e) => {
+      if (e.target.checked && !sum.value) {
+        const [s, ...d] = (await git(["log", "-1", "--format=%B"]).catch(() => "")).trim().split("\n");
+        sum.value = s || ""; desc.value = d.join("\n").trim();
+      }
+    };
+    const list = $("#fileList");
+    list.onclick = (e) => {
+      const row = e.target.closest(".vrow"); if (!row) return;
+      const it = list._items[row.dataset.i];
+      if (e.target.closest(".act")) return fileAction(it, e.target.closest(".act").dataset.a);
+      if (!it.h) { S.sel = { path: it.path, area: it.area }; S.lineSel.clear(); drawFiles(); showDiff(); }
+    };
+    list.ondblclick = (e) => { const it = list._items[e.target.closest(".vrow")?.dataset.i]; if (it && !it.h) fileAction(it, it.area === "staged" ? "unstage" : "stage"); };
+    list.oncontextmenu = (e) => { const it = list._items[e.target.closest(".vrow")?.dataset.i]; if (it && !it.h) fileMenu(e, it); };
+  }
+  drawFiles();
+  const items = $("#fileList")._items;
+  if (S.sel && !items.some((x) => !x.h && x.path === S.sel.path && x.area === S.sel.area)) {
+    const same = items.find((x) => !x.h && x.path === S.sel.path); // arquivo mudou de área (ex.: stage parcial)
+    S.sel = same ? { path: same.path, area: same.area } : null;
+  }
+  showDiff();
+}
+
+function drawFiles() {
+  const list = $("#fileList");
+  const items = fileItems();
+  list._items = items;
+  if (!items.length) { list.innerHTML = `<div class="empty">Nada para commitar ✓</div>`; return; }
+  const row = (it) => it.h
+    ? `<span>${esc(it.label)} · ${it.n}</span>${it.act ? `<button class="sm act" style="visibility:visible" data-a="${it.area === "staged" ? "unstageAll" : "stageAll"}">${it.act}</button>` : ""}`
+    : `<span class="st st-${esc(it.code)}">${esc(it.code)}</span><span class="path" title="${esc(it.orig ? it.orig + " → " + it.path : it.path)}">${pathHtml(it.path)}</span>
+       <button class="sm act" data-a="${it.area === "staged" ? "unstage" : it.area === "conflict" ? "resolve" : "stage"}">${it.area === "staged" ? "−" : it.area === "conflict" ? "✓" : "+"}</button>`;
+  row.cls = (it) => (it.h ? "ghead" : S.sel && it.path === S.sel.path && it.area === S.sel.area ? "on" : "");
+  vlist(list, items, 26, row);
+}
+
+async function fileAction(it, a) {
+  const p = it.path;
+  const paths = it.orig ? [it.orig, p] : [p];
+  if (a === "stage") return run("Stage", () => git(["add", "-A", "--", ...paths]));
+  if (a === "unstage") return run("Unstage", () => git(["restore", "--staged", "--", ...paths]));
+  if (a === "resolve") return run("Marcando resolvido", () => git(["add", "--", p]));
+  if (a === "stageAll") return run("Stage tudo", () => git(["add", "-A"]));
+  if (a === "unstageAll") return run("Unstage tudo", () => git(["reset", "-q"]));
+}
+
+function fileMenu(e, it) {
+  const abs = S.repo + "\\" + norm(it.path);
+  const ext = it.path.includes(".") ? "*." + it.path.split(".").pop() : null;
+  menu(e, [
+    it.area === "unstaged" && { label: "Stage", fn: () => fileAction(it, "stage") },
+    it.area === "staged" && { label: "Unstage", fn: () => fileAction(it, "unstage") },
+    it.area === "conflict" && { label: "Usar a versão --ours (minha)", fn: () => run("Usando ours", async () => { await git(["checkout", "--ours", "--", it.path]); await git(["add", "--", it.path]); }) },
+    it.area === "conflict" && { label: "Usar a versão --theirs (deles)", fn: () => run("Usando theirs", async () => { await git(["checkout", "--theirs", "--", it.path]); await git(["add", "--", it.path]); }) },
+    it.area === "conflict" && { label: "Marcar como resolvido", fn: () => fileAction(it, "resolve") },
+    "-",
+    { label: "Abrir no VS Code", fn: () => invoke("open_in", { app: "code", path: abs }).catch(toast) },
+    { label: "Mostrar no Explorer", fn: () => T.opener.revealItemInDir(abs) },
+    { label: "Copiar caminho", fn: () => navigator.clipboard.writeText(it.path) },
+    it.untracked && { label: `Ignorar este arquivo`, fn: () => ignore(it.path) },
+    it.untracked && ext && { label: `Ignorar todos ${ext}`, fn: () => ignore(ext) },
+    "-",
+    it.area === "unstaged" && { label: "Descartar alterações", danger: true, fn: () => discard([it]) },
+    { label: "Descartar TODAS as alterações…", danger: true, fn: () => discardAll() },
+  ]);
+}
+
+async function ignore(pattern) {
+  await invoke("append_gitignore", { repo: S.repo, line: "/" === pattern[0] || pattern.startsWith("*") ? pattern : "/" + pattern }).catch((e) => toast(e, true));
+  refresh();
+}
+
+async function discard(items) {
+  if (!(await confirmBox("Descartar alterações?", items.map((i) => i.path).join("\n") + "\n\nIsso não pode ser desfeito.", "Descartar"))) return;
+  const tracked = items.filter((i) => !i.untracked).map((i) => i.path);
+  const untracked = items.filter((i) => i.untracked).map((i) => i.path);
+  run("Descartando", async () => {
+    if (tracked.length) await git(["restore", "--worktree", "--", ...tracked]);
+    if (untracked.length) await git(["clean", "-f", "--", ...untracked]);
+  });
+}
+async function discardAll() {
+  const n = S.st.files.length;
+  if (!(await confirmBox("Descartar TUDO?", `${n} arquivo(s): alterações, stage e arquivos novos serão perdidos.\nIsso não pode ser desfeito.`, "Descartar tudo"))) return;
+  run("Descartando tudo", async () => { await git(["reset", "--hard", "-q"]); await git(["clean", "-fd"]); });
+}
+
+async function commit(push) {
+  const sum = $("#cSum").value.trim(), desc = $("#cDesc").value.trim(), amend = $("#cAmend").checked;
+  if (!sum) return toast("Escreva o resumo do commit", true);
+  const staged = S.st.files.filter((x) => !x.conflict && !x.untracked && x.xy[0] !== ".");
+  if (!staged.length && !amend) {
+    if (!S.st.files.length) return toast("Nada para commitar", true);
+    if (!(await confirmBox("Nada em stage", "Fazer stage de todas as alterações e commitar?", "Stage tudo e commitar", false))) return;
+    if (!(await run("Stage tudo", () => git(["add", "-A"])))) return;
+  }
+  const ok = await run(amend ? "Amend" : "Commit", () => git(["commit", ...(amend ? ["--amend"] : []), "-F", "-"], { stdin: sum + (desc ? "\n\n" + desc : "") + "\n" }));
+  if (!ok) return;
+  $("#cSum").value = ""; $("#cDesc").value = ""; $("#cAmend").checked = false; localStorage["msg:" + S.repo] = "";
+  if (push) await doPush(amend);
+}
+
+// ---------- diff ----------
+function renderDiff(el, d, { selectable = false, all = false } = {}) {
+  if (d.binary) return (el.innerHTML = `<div class="note">Arquivo binário.</div>`);
+  if (!d.hunks.length) return (el.innerHTML = `<div class="note">${d.header.some((l) => l.startsWith("old mode")) ? "Só a permissão do arquivo mudou." : "Sem diferenças de conteúdo."}</div>`);
+  let html = "", count = 0;
+  d.hunks.forEach((h, hi) => {
+    const m = h.header.match(/@@ -(\d+)(?:,\d+)? \+(\d+)/) || [0, 1, 1];
+    let o = +m[1], n = +m[2];
+    html += `<div class="hunk"><div class="hh"><span class="spacer">${esc(h.header)}</span>${selectable ? hunkButtons(hi) : ""}</div>`;
+    for (let li = 0; li < h.lines.length; li++) {
+      if (!all && ++count > DIFF_LIMIT) break;
+      const l = h.lines[li].replace(/\r$/, ""), c = l[0];
+      const cls = c === "+" ? "add" : c === "-" ? "del" : c === "\\" ? "meta" : "ctx";
+      const on = cls === "add" || cls === "ctx" ? n++ : "", oo = cls === "del" || cls === "ctx" ? o++ : "";
+      html += `<div class="ln ${cls} ${S.lineSel.has(hi + ":" + li) ? "sel" : ""}" data-k="${hi}:${li}"><span class="n">${oo}</span><span class="n">${on}</span><span class="t">${esc(l)}</span></div>`;
+    }
+    html += "</div>";
+  });
+  if (!all && count > DIFF_LIMIT) html += `<div class="note"><button id="showAll">Mostrar diff inteiro (${count}+ linhas)</button></div>`;
+  el.innerHTML = html;
+  $("#showAll", el)?.addEventListener("click", () => renderDiff(el, d, { selectable, all: true }));
+}
+
+function hunkButtons(hi) {
+  const a = S.sel.area;
+  return a === "unstaged"
+    ? `<button class="sm" data-h="${hi}" data-op="stage">Stage hunk</button><button class="sm" data-h="${hi}" data-op="discard">Descartar hunk</button>`
+    : a === "staged" ? `<button class="sm" data-h="${hi}" data-op="unstage">Unstage hunk</button>` : "";
+}
+
+async function applyLines(keys, op) {
+  const patch = partialPatch(S.diff, keys, op !== "stage");
+  const args = { stage: ["--cached"], unstage: ["--cached", "--reverse"], discard: ["--reverse"] }[op];
+  if (op === "discard" && !(await confirmBox("Descartar linhas?", "As linhas escolhidas voltam ao último commit/stage. Não dá para desfazer.", "Descartar"))) return;
+  S.lineSel.clear();
+  run({ stage: "Stage parcial", unstage: "Unstage parcial", discard: "Descartando linhas" }[op], () => git(["apply", ...args, "--recount", "--whitespace=nowarn", "-"], { stdin: patch }));
+}
+
+let diffSeq = 0;
+async function showDiff() {
+  const pane = $("#diffPane"), bar = $("#diffBar");
+  if (!pane) return;
+  if (!S.sel) { bar.innerHTML = ""; pane.innerHTML = `<div class="note">Selecione um arquivo.</div>`; return; }
+  const it = $("#fileList")._items.find((x) => !x.h && x.path === S.sel.path && x.area === S.sel.area);
+  if (!it) return;
+  const seq = ++diffSeq;
+  const paths = it.orig ? [it.orig, it.path] : [it.path];
+  let out;
+  try {
+    out = it.untracked
+      ? await git(["diff", "--no-index", "--no-ext-diff", "--", "/dev/null", it.path], { ok: [0, 1] })
+      : await git(["diff", "--no-ext-diff", "-M", ...(it.area === "staged" ? ["--cached"] : []), "--", ...paths]);
+  } catch (e) { out = ""; toast(e.message, true); }
+  if (seq !== diffSeq) return; // chegou um clique mais novo
+  S.diff = parseDiff(out);
+  const selectable = !it.untracked && it.area !== "conflict";
+  const drawBar = () => {
+    const n = S.lineSel.size;
+    bar.innerHTML = `<span class="path mono" title="${esc(it.path)}">${pathHtml(it.path)}</span>
+      ${n ? `<span class="dim">${n} linha(s)</span>${it.area === "unstaged" ? `<button class="sm" data-op="stage">Stage linhas</button><button class="sm" data-op="discard">Descartar linhas</button>` : `<button class="sm" data-op="unstage">Unstage linhas</button>`}<button class="sm" data-op="clear">Limpar</button>` : selectable ? `<span class="dim">clique nas linhas +/− para stage parcial</span>` : ""}`;
+  };
+  drawBar();
+  renderDiff(pane, S.diff, { selectable });
+  let last = null;
+  pane.onclick = (e) => {
+    const b = e.target.closest("button[data-op]");
+    if (b) { const hi = +b.dataset.h; return applyLines(new Set(S.diff.hunks[hi].lines.map((_, li) => hi + ":" + li)), b.dataset.op); }
+    const ln = e.target.closest(".ln.add,.ln.del");
+    if (!ln || !selectable || getSelection().toString()) return;
+    const k = ln.dataset.k;
+    const all = [...pane.querySelectorAll(".ln.add,.ln.del")];
+    const targets = e.shiftKey && last ? all.slice(Math.min(all.indexOf(last), all.indexOf(ln)), Math.max(all.indexOf(last), all.indexOf(ln)) + 1) : [ln];
+    const on = !S.lineSel.has(k);
+    for (const t of targets) { t.classList.toggle("sel", on); on ? S.lineSel.add(t.dataset.k) : S.lineSel.delete(t.dataset.k); }
+    last = ln;
+    drawBar();
+  };
+  bar.onclick = (e) => {
+    const op = e.target.dataset.op;
+    if (op === "clear") { S.lineSel.clear(); pane.querySelectorAll(".sel").forEach((x) => x.classList.remove("sel")); drawBar(); }
+    else if (op) applyLines(new Set(S.lineSel), op);
+  };
+}
+
+// ---------- Histórico ----------
+const LOG_FMT = "%H%x1f%P%x1f%an%x1f%at%x1f%D%x1f%s%x1e";
+const PAGE = 400;
+let logLoading = false;
+
+async function loadLog() {
+  if (logLoading || S.logDone) return;
+  logLoading = true;
+  try {
+    const args = ["log", "--topo-order", `--format=${LOG_FMT}`, `--skip=${S.log.length}`, `-n${PAGE}`];
+    if (S.logAll) args.push("--all");
+    if (S.logQuery) args.push("-i", `--grep=${S.logQuery}`);
+    const out = await git(args, { ok: [0, 128] }); // 128 = repo sem commits
+    const rows = out.split("\x1e").map((r) => r.replace(/^\n/, "")).filter(Boolean).map((r) => {
+      const [sha, parents, author, at, refs, subject] = r.split("\x1f");
+      return { sha, parents: parents ? parents.split(" ") : [], author, at: +at, refs, subject };
+    });
+    if (!S.log.length) S.lanes = [];
+    if (!S.logQuery) for (const c of rows) layoutLane(c);
+    S.log.push(...rows);
+    S.logDone = rows.length < PAGE;
+  } finally { logLoading = false; }
+}
+
+// grafo: cada commit ganha a coluna onde era esperado e passa a esperar pelos pais
+function layoutLane(c) {
+  const lanes = S.lanes, before = lanes.slice();
+  let col = lanes.indexOf(c.sha);
+  if (col < 0) { col = lanes.indexOf(null); if (col < 0) col = lanes.length; }
+  for (let i = 0; i < lanes.length; i++) if (lanes[i] === c.sha) lanes[i] = null;
+  lanes[col] = c.parents[0] || null;
+  for (const p of c.parents.slice(1)) if (!lanes.includes(p)) { const f = lanes.indexOf(null); f < 0 ? lanes.push(p) : (lanes[f] = p); }
+  while (lanes.length && lanes[lanes.length - 1] === null) lanes.pop();
+  c.g = { col, before, after: lanes.slice() };
+}
+
+const LANE_COLORS = ["#4f8cff", "#3fb950", "#d29922", "#f778ba", "#a371f7", "#39c5cf", "#f85149", "#e3b341"];
+function graphSvg(c, h) {
+  if (!c.g) return "";
+  const { col, before, after } = c.g, W = 12, X = (i) => 8 + i * W, mid = h / 2;
+  const width = X(Math.max(before.length, after.length, col + 1)) + 4;
+  let s = "";
+  const line = (x1, y1, x2, y2, i) => (s += `<path d="M${x1} ${y1} C${x1} ${(y1 + y2) / 2} ${x2} ${(y1 + y2) / 2} ${x2} ${y2}" stroke="${LANE_COLORS[i % 8]}" stroke-width="2" fill="none"/>`);
+  before.forEach((sha, i) => sha && line(X(i), 0, sha === c.sha ? X(col) : X(i), mid, sha === c.sha ? col : i));
+  after.forEach((sha, i) => sha && line(c.parents.includes(sha) && before[i] !== sha ? X(col) : X(i), mid, X(i), h, i));
+  s += `<circle cx="${X(col)}" cy="${mid}" r="4" fill="${LANE_COLORS[col % 8]}" stroke="#15171c" stroke-width="1.5"/>`;
+  return `<svg class="graph" width="${width}" height="${h}">${s}</svg>`;
+}
+
+function refChips(refs) {
+  if (!refs) return "";
+  return refs.split(", ").map((r) => {
+    if (r.startsWith("HEAD -> ")) return `<span class="ref head">${esc(r.slice(8))}</span>`;
+    if (r.startsWith("tag: ")) return `<span class="ref tag">${esc(r.slice(5))}</span>`;
+    if (r === "HEAD") return `<span class="ref head">HEAD</span>`;
+    return `<span class="ref ${S.remotes.some((x) => r.startsWith(x + "/")) ? "remote" : ""}">${esc(r)}</span>`;
+  }).join("");
+}
+
+async function viewHistory() {
+  const v = $("#view");
+  if (!$("#logList", v)) {
+    v.innerHTML = `<div class="col grow" style="max-width:60%">
+        <div class="bar"><input id="logQ" placeholder="Buscar na mensagem (Enter)" spellcheck="false" />
+          <label class="dim"><input type="checkbox" id="logAll" /> Todas as branches</label></div>
+        <div id="logList" class="vlist"></div></div>
+      <div class="col grow" id="commitPane" style="border-left:1px solid var(--line)"><div class="note">Selecione um commit.</div></div>`;
+    $("#logQ").value = S.logQuery; $("#logAll").checked = S.logAll;
+    $("#logQ").onkeydown = (e) => { if (e.key === "Enter") { S.logQuery = e.target.value.trim(); S.log = []; S.logDone = false; viewHistory(); } };
+    $("#logAll").onchange = (e) => { S.logAll = e.target.checked; S.log = []; S.logDone = false; viewHistory(); };
+    const list = $("#logList");
+    list.onclick = (e) => { const c = S.log[e.target.closest(".vrow")?.dataset.i]; if (c) { S.commit = c; drawLog(); showCommit(c); } };
+    list.oncontextmenu = (e) => { const c = S.log[e.target.closest(".vrow")?.dataset.i]; if (c) commitMenu(e, c); };
+  }
+  if (!S.log.length) { S.remotes = (await git(["remote"])).split("\n").filter(Boolean); await loadLog(); }
+  drawLog();
+}
+
+function drawLog() {
+  const list = $("#logList");
+  if (!list) return;
+  if (!S.log.length) { list.innerHTML = `<div class="empty">Sem commits.</div>`; return; }
+  const row = (c) => `${graphSvg(c, 28)}${refChips(c.refs)}<span class="cmsg">${esc(c.subject)}</span><span class="when">${esc(c.author)} · ${ago(c.at)}</span>`;
+  row.cls = (c) => (S.commit?.sha === c.sha ? "on" : "");
+  vlist(list, S.log, 28, row, () => { if (!S.logDone && !logLoading) loadLog().then(drawLog); });
+}
+
+async function showCommit(c) {
+  const pane = $("#commitPane");
+  const parent = c.parents[0] || EMPTY_TREE;
+  const [body, files] = await Promise.all([
+    git(["show", "-s", "--format=%B%x00%an <%ae>%x00%ad", "--date=format:%d/%m/%Y %H:%M", c.sha]),
+    git(["diff-tree", "-r", "-z", "--name-status", "-M", "--no-commit-id", parent, c.sha]),
+  ]);
+  if (S.commit !== c) return;
+  const [msg, who, when] = body.split("\0");
+  const parts = files.split("\0").filter(Boolean), fl = [];
+  for (let i = 0; i < parts.length; i++) {
+    const s = parts[i][0];
+    if (s === "R" || s === "C") { fl.push({ s, orig: parts[i + 1], path: parts[i + 2] }); i += 2; }
+    else fl.push({ s, path: parts[++i] });
+  }
+  pane.innerHTML = `<div class="detail"><h3>${esc(c.subject)}</h3><pre>${esc(msg.trim().split("\n").slice(1).join("\n").trim())}</pre>
+      <div class="dim">${esc(who)} · ${esc(when)} · <span class="mono" style="cursor:pointer" id="copySha" title="Copiar">${c.sha.slice(0, 10)}</span>${c.parents.length > 1 ? " · merge" : ""}</div></div>
+    <div class="split-v"><div class="files-mini">${fl.map((f, i) => `<div class="vrow" data-f="${i}"><span class="st st-${f.s}">${f.s}</span><span class="path">${pathHtml(f.path)}</span></div>`).join("")}</div>
+    <div class="diff" id="cDiff"><div class="note">${fl.length} arquivo(s). Clique em um para ver o diff.</div></div></div>`;
+  $("#copySha").onclick = () => { navigator.clipboard.writeText(c.sha); toast("SHA copiado"); };
+  $(".files-mini", pane).onclick = async (e) => {
+    const r = e.target.closest("[data-f]"); if (!r) return;
+    pane.querySelectorAll(".files-mini .on").forEach((x) => x.classList.remove("on")); r.classList.add("on");
+    const f = fl[r.dataset.f];
+    const out = await git(["diff", "--no-ext-diff", "-M", parent, c.sha, "--", ...(f.orig ? [f.orig, f.path] : [f.path])]);
+    S.lineSel.clear();
+    renderDiff($("#cDiff"), parseDiff(out));
+  };
+}
+
+function commitMenu(e, c) {
+  const short = c.sha.slice(0, 8);
+  menu(e, [
+    { label: "Copiar SHA", fn: () => navigator.clipboard.writeText(c.sha) },
+    { label: "Criar branch aqui…", fn: async () => { const n = await ask("Nova branch em " + short, "Nome"); if (n) run("Criando branch", () => git(["switch", "-c", n, c.sha])); } },
+    { label: "Criar tag aqui…", fn: () => createTag(c.sha) },
+    { label: "Checkout (detached)", fn: () => checkout(c.sha, ["--detach"]) },
+    "-",
+    { label: "Cherry-pick na branch atual", fn: () => run("Cherry-pick", () => git(["cherry-pick", c.sha])) },
+    { label: "Reverter este commit", fn: () => run("Revert", () => git(["revert", "--no-edit", c.sha])) },
+    "-",
+    { label: "Reset soft até aqui (mantém tudo em stage)", fn: () => reset("soft", c) },
+    { label: "Reset mixed até aqui (mantém alterações)", fn: () => reset("mixed", c) },
+    { label: "Reset hard até aqui (APAGA alterações)", danger: true, fn: () => reset("hard", c) },
+    "-",
+    { label: "Abrir no GitHub", fn: async () => { const u = await webUrl(); if (u) T.opener.openUrl(`${u}/commit/${c.sha}`); } },
+  ]);
+}
+async function reset(mode, c) {
+  if (mode !== "soft" && !(await confirmBox(`Reset ${mode}?`, `A branch ${S.st.head} vai apontar para ${c.sha.slice(0, 8)} "${c.subject}".${mode === "hard" ? "\nAlterações não commitadas serão PERDIDAS." : ""}`, "Reset"))) return;
+  run("Reset " + mode, () => git(["reset", "--" + mode, c.sha]));
+}
+
+// ---------- Branches & Tags ----------
+async function viewBranches() {
+  const v = $("#view");
+  const out = await git(["for-each-ref", "--sort=-committerdate", "--format=%(refname)%1f%(upstream:short)%1f%(upstream:track)%1f%(committerdate:unix)%1f%(HEAD)%1f%(subject)", "refs/heads", "refs/remotes", "refs/tags"]);
+  const refs = out.split("\n").filter(Boolean).map((l) => {
+    const [ref, up, track, at, head, subject] = l.split("\x1f");
+    return { ref, up, track, at: +at, head: head === "*", subject };
+  }).filter((r) => !r.ref.endsWith("/HEAD"));
+  const local = refs.filter((r) => r.ref.startsWith("refs/heads/")).map((r) => ({ ...r, name: r.ref.slice(11), kind: "local" }));
+  const remote = refs.filter((r) => r.ref.startsWith("refs/remotes/")).map((r) => ({ ...r, name: r.ref.slice(13), kind: "remote" }));
+  const tags = refs.filter((r) => r.ref.startsWith("refs/tags/")).map((r) => ({ ...r, name: r.ref.slice(10), kind: "tag" }));
+  const q = $("#brQ")?.value || "";
+  v.innerHTML = `<div class="col grow"><div class="bar"><input id="brQ" placeholder="Filtrar branches e tags" spellcheck="false" />
+      <button id="newBr" class="primary">Nova branch</button><button id="newTag">Nova tag</button><button id="pushTags">Push tags</button></div>
+    <div class="list" id="brList"></div></div>`;
+  const all = [...local, ...remote, ...tags];
+  const draw = () => {
+    const f = $("#brQ").value.toLowerCase();
+    const sec = (title, list) => {
+      list = list.filter((r) => r.name.toLowerCase().includes(f));
+      return list.length ? `<div class="section">${title} · ${list.length}</div>` + list.map((r) => `<div class="item" data-ref="${esc(r.ref)}">
+        <span class="name ${r.head ? "cur" : ""}">${esc(r.name)}</span>
+        ${r.up ? `<span class="dim mono">→ ${esc(r.up)}</span>` : ""}${r.track ? `<span class="ref">${esc(r.track.replace("ahead", "↑").replace("behind", "↓").replace(/[[\]]/g, ""))}</span>` : ""}
+        <span class="grow dim">${esc(r.subject)}</span><span class="when">${ago(r.at)}</span></div>`).join("") : "";
+    };
+    $("#brList").innerHTML = sec("Locais", local) + sec("Remotas", remote) + sec("Tags", tags) || `<div class="empty">Nada encontrado.</div>`;
+  };
+  $("#brQ").value = q; draw();
+  $("#brQ").oninput = draw;
+  $("#newBr").onclick = () => newBranch();
+  $("#newTag").onclick = () => createTag("HEAD");
+  $("#pushTags").onclick = () => run("Push tags", () => git(["push", "--tags"]));
+  const find = (e) => all.find((r) => r.ref === e.target.closest(".item")?.dataset.ref);
+  $("#brList").ondblclick = (e) => { const r = find(e); if (r) branchDefault(r); };
+  $("#brList").onclick = $("#brList").oncontextmenu = (e) => { const r = find(e); if (r) branchMenu(e, r); };
+}
+
+function branchDefault(r) {
+  if (r.kind === "local") return checkout(r.name);
+  if (r.kind === "remote") return checkoutRemote(r.name);
+  return checkout(r.name, ["--detach"]);
+}
+async function checkoutRemote(name) {
+  const local = name.split("/").slice(1).join("/");
+  const exists = (await git(["branch", "--list", local])).trim();
+  return exists ? checkout(local) : checkout(local, ["--track", name], true);
+}
+
+function branchMenu(e, r) {
+  const cur = S.st.head;
+  const items = [{ label: r.kind === "local" ? "Checkout" : r.kind === "remote" ? "Checkout (cria branch local)" : "Checkout (detached)", fn: () => branchDefault(r) }];
+  if (!r.head) items.push(
+    { label: `Merge ${r.name} → ${cur}`, fn: () => run("Merge", () => git(["merge", "--no-edit", r.name])) },
+    r.kind !== "tag" && { label: `Rebase ${cur} em ${r.name}`, fn: async () => { if (await confirmBox("Rebase?", `Reescreve os commits de ${cur} em cima de ${r.name}.`, "Rebase", false)) run("Rebase", () => git(["rebase", r.name])); } },
+  );
+  if (r.kind === "local") items.push(
+    { label: "Nova branch a partir desta…", fn: () => newBranch(r.name) },
+    { label: "Renomear…", fn: async () => { const n = await ask("Renomear " + r.name, "Novo nome", r.name); if (n && n !== r.name) run("Renomeando", () => git(["branch", "-m", r.name, n])); } },
+    { label: "Push", fn: () => run("Push " + r.name, () => git(["push", "-u", S.remotes[0] || "origin", r.name])) },
+    { label: "Criar Pull Request no GitHub", fn: () => openPR(r.name) },
+    "-",
+    !r.head && { label: "Excluir branch…", danger: true, fn: () => deleteBranch(r) },
+  );
+  if (r.kind === "remote") items.push("-", { label: "Excluir branch remota…", danger: true, fn: async () => {
+    const [rem, ...b] = r.name.split("/");
+    if (await confirmBox("Excluir no servidor?", `git push ${rem} --delete ${b.join("/")}`, "Excluir")) run("Excluindo remota", () => git(["push", rem, "--delete", b.join("/")]));
+  } });
+  if (r.kind === "tag") items.push(
+    { label: "Push tag", fn: () => run("Push tag", () => git(["push", S.remotes[0] || "origin", "refs/tags/" + r.name])) },
+    "-",
+    { label: "Excluir tag (local)", danger: true, fn: () => run("Excluindo tag", () => git(["tag", "-d", r.name])) },
+  );
+  menu(e, items);
+}
+
+async function deleteBranch(r) {
+  if (!(await confirmBox("Excluir branch?", r.name, "Excluir"))) return;
+  try { await git(["branch", "-d", r.name]); refresh(); }
+  catch (e) {
+    if (await confirmBox("Branch não mergeada", `${e.message}\n\nExcluir mesmo assim? Os commits dela podem se perder.`, "Forçar exclusão")) run("Excluindo", () => git(["branch", "-D", r.name]));
+  }
+}
+
+async function newBranch(from = null) {
+  const r = await dialog({ title: "Nova branch" + (from ? ` a partir de ${from}` : ""), fields: [{ name: "n", label: "Nome", ph: "feat/minha-feature" }, { name: "co", label: "Fazer checkout", type: "check", value: true }], buttons: [{ id: "ok", label: "Criar" }] });
+  if (!r?.n) return;
+  run("Criando branch", () => git(r.co ? ["switch", "-c", r.n, ...(from ? [from] : [])] : ["branch", r.n, ...(from ? [from] : [])]));
+}
+async function createTag(target) {
+  const r = await dialog({ title: "Nova tag", fields: [{ name: "n", label: "Nome", ph: "v1.0.0" }, { name: "m", label: "Mensagem (opcional, cria tag anotada)" }, { name: "p", label: "Fazer push da tag", type: "check" }], buttons: [{ id: "ok", label: "Criar" }] });
+  if (!r?.n) return;
+  run("Criando tag", async () => {
+    await git(r.m ? ["tag", "-a", r.n, "-m", r.m, target] : ["tag", r.n, target]);
+    if (r.p) await git(["push", S.remotes[0] || "origin", "refs/tags/" + r.n]);
+  });
+}
+
+// checkout com saída para alterações locais que bloqueiam a troca
+async function checkout(target, extra = [], create = false) {
+  const args = create ? ["switch", "-c", target, ...extra] : ["switch", ...extra, target];
+  if (extra.includes("--detach")) args.splice(0, args.length, "switch", "--detach", target);
+  try { await git(args); setStatus("Checkout " + target + " ✓"); refresh(); }
+  catch (e) {
+    if (!/overwritten|commit your changes|stash them/i.test(e.message)) return toast(e.message, true);
+    const r = await dialog({ title: "Você tem alterações locais", text: `Elas impedem trocar para ${target}.`, buttons: [{ id: "leave", label: "Deixar no stash" }, { id: "bring", label: "Levar para a outra branch" }] });
+    if (!r) return;
+    run("Trocando de branch", async () => {
+      await git(["stash", "push", "-u", "-m", `BLZR: alterações de ${S.st.head}`]);
+      await git(args);
+      if (r._b === "bring") await git(["stash", "pop"]);
+    });
+  }
+}
+
+// ---------- Stash ----------
+async function viewStash() {
+  const out = await git(["stash", "list", "--format=%gd%x1f%s%x1f%ct"]);
+  const list = out.split("\n").filter(Boolean).map((l) => { const [ref, msg, at] = l.split("\x1f"); return { ref, msg, at: +at }; });
+  $("#view").innerHTML = `<div class="col left"><div class="bar"><button id="newStash" class="primary">Novo stash</button><span class="dim">${list.length} stash(es)</span></div>
+      <div class="list" id="stList">${list.map((s, i) => `<div class="item" data-i="${i}"><span class="mono dim">${esc(s.ref)}</span><span class="grow">${esc(s.msg)}</span><span class="when">${ago(s.at)}</span></div>`).join("") || `<div class="empty">Nenhum stash.</div>`}</div></div>
+    <div class="col grow"><div class="bar" id="stBar"></div><div class="diff" id="stDiff"><div class="note">Selecione um stash.</div></div></div>`;
+  $("#newStash").onclick = async () => {
+    const r = await dialog({ title: "Novo stash", fields: [{ name: "m", label: "Mensagem" }, { name: "u", label: "Incluir arquivos novos (untracked)", type: "check", value: true }, { name: "s", label: "Só o que está em stage", type: "check" }], buttons: [{ id: "ok", label: "Guardar" }] });
+    if (r) run("Stash", () => git(["stash", "push", ...(r.u ? ["-u"] : []), ...(r.s ? ["--staged"] : []), ...(r.m ? ["-m", r.m] : [])]));
+  };
+  $("#stList").onclick = async (e) => {
+    const el = e.target.closest(".item"); if (!el) return;
+    const s = list[el.dataset.i];
+    $("#stList").querySelectorAll(".on").forEach((x) => x.classList.remove("on")); el.classList.add("on");
+    $("#stBar").innerHTML = `<span class="mono grow">${esc(s.ref)}</span><button data-o="apply">Aplicar</button><button data-o="pop" class="primary">Aplicar e remover (pop)</button><button data-o="branch">Criar branch</button><button data-o="drop" class="danger">Descartar</button>`;
+    $("#stBar").onclick = async (ev) => {
+      const o = ev.target.dataset.o; if (!o) return;
+      if (o === "drop" && !(await confirmBox("Descartar stash?", s.msg, "Descartar"))) return;
+      if (o === "branch") { const n = await ask("Branch a partir do stash", "Nome"); if (n) run("Criando branch", () => git(["stash", "branch", n, s.ref])); return; }
+      run({ apply: "Aplicando stash", pop: "Pop", drop: "Descartando stash" }[o], () => git(["stash", o, s.ref]));
+    };
+    S.lineSel.clear();
+    renderDiff($("#stDiff"), parseDiff(await git(["stash", "show", "-p", "-u", "--no-ext-diff", s.ref])));
+  };
+}
+
+// ---------- Worktrees ----------
+async function viewWorktrees() {
+  const out = await git(["worktree", "list", "--porcelain"]);
+  const wts = out.trim().split("\n\n").filter(Boolean).map((b) => {
+    const w = {};
+    for (const l of b.split("\n")) { const [k, ...v] = l.split(" "); w[k] = v.join(" ") || true; }
+    return { path: norm(w.worktree), branch: w.branch ? w.branch.replace("refs/heads/", "") : w.detached ? "(detached)" : "", head: w.HEAD, locked: w.locked, prunable: w.prunable, bare: w.bare };
+  });
+  $("#view").innerHTML = `<div class="col grow"><div class="bar"><button id="newWt" class="primary">Nova worktree</button><button id="pruneWt">Limpar órfãs (prune)</button></div>
+    <div class="list" id="wtList">${wts.map((w, i) => `<div class="item" data-i="${i}"><span class="name ${norm(w.path).toLowerCase() === S.repo.toLowerCase() ? "cur" : ""}">${esc(w.branch || "bare")}</span>
+      <span class="grow dim">${esc(w.path)}</span>${w.locked ? `<span class="ref tag">locked</span>` : ""}${w.prunable ? `<span class="ref">órfã</span>` : ""}<span class="mono dim">${(w.head || "").slice(0, 8)}</span></div>`).join("")}</div></div>`;
+  $("#pruneWt").onclick = () => run("Prune", () => git(["worktree", "prune", "-v"]));
+  $("#newWt").onclick = async () => {
+    const r = await dialog({ title: "Nova worktree", fields: [
+      { name: "b", label: "Branch (nova ou existente)", ph: "feat/x" },
+      { name: "p", label: "Pasta", value: S.repo + "-wt\\" },
+      { name: "base", label: "Base para branch nova", value: S.st.head },
+    ], buttons: [{ id: "ok", label: "Criar" }] });
+    if (!r?.b || !r.p) return;
+    const path = r.p.endsWith("\\") ? r.p + r.b.replace(/[\\/]/g, "-") : r.p;
+    const exists = (await git(["branch", "--list", r.b])).trim();
+    const ok = await run("Criando worktree", () => git(exists ? ["worktree", "add", path, r.b] : ["worktree", "add", "-b", r.b, path, r.base]));
+    if (ok && (await confirmBox("Worktree criada", path + "\n\nAbrir no BLZR Git?", "Abrir", false))) addRepo(path);
+  };
+  $("#wtList").onclick = $("#wtList").oncontextmenu = (e) => {
+    const w = wts[e.target.closest(".item")?.dataset.i]; if (!w) return;
+    const isMain = w === wts[0];
+    menu(e, [
+      { label: "Abrir no BLZR Git", fn: () => addRepo(w.path) },
+      { label: "Abrir no VS Code", fn: () => invoke("open_in", { app: "code", path: w.path }).catch(toast) },
+      { label: "Abrir no Explorer", fn: () => T.opener.openPath(w.path) },
+      { label: "Abrir terminal aqui", fn: () => invoke("open_in", { app: "terminal", path: w.path }).catch(toast) },
+      { label: "Copiar caminho", fn: () => navigator.clipboard.writeText(w.path) },
+      !isMain && "-",
+      !isMain && { label: w.locked ? "Destravar" : "Travar", fn: () => run("Worktree", () => git(["worktree", w.locked ? "unlock" : "lock", w.path])) },
+      !isMain && { label: "Remover worktree…", danger: true, fn: () => removeWorktree(w) },
+    ]);
+  };
+}
+
+async function removeWorktree(w) {
+  const links = await invoke("worktree_links", { path: w.path });
+  if (links.length) {
+    const ok = await confirmBox("A worktree tem junctions/symlinks", `Remover a worktree com eles poderia apagar o conteúdo para onde apontam:\n\n${links.join("\n")}\n\nRemover só os links (o conteúdo original fica intacto) e depois a worktree?`, "Remover links e worktree");
+    if (!ok) return;
+    try { await invoke("remove_links", { paths: links }); } catch (e) { return toast(String(e), true); }
+  } else if (!(await confirmBox("Remover worktree?", w.path, "Remover"))) return;
+  try { await git(["worktree", "remove", w.path]); refresh(); toast("Worktree removida"); }
+  catch (e) {
+    if (await confirmBox("Worktree com alterações", e.message + "\n\nForçar a remoção? Alterações não commitadas dela serão perdidas.", "Forçar")) run("Removendo worktree", () => git(["worktree", "remove", "--force", w.path]));
+  }
+  if (norm(w.path) === S.repo) { S.repos = S.repos.filter((r) => r !== S.repo); openRepo(S.repos[0] || null); }
+}
+
+// ---------- remoto ----------
+async function webUrl() {
+  const remote = S.remotes.includes("origin") ? "origin" : S.remotes[0];
+  if (!remote) return toast("Sem remote", true);
+  const url = (await git(["remote", "get-url", remote])).trim();
+  const m = url.match(/github\.com[:/](.+?)(?:\.git)?\/?$/);
+  if (!m) return toast("Remote não é do GitHub: " + url, true);
+  return "https://github.com/" + m[1];
+}
+async function openPR(branch = S.st.head) { const u = await webUrl(); if (u) T.opener.openUrl(`${u}/compare/${encodeURIComponent(branch)}?expand=1`); }
+
+async function doPush(force = false) {
+  const st = S.st;
+  if (st.head === "(detached)") return toast("HEAD destacado: crie uma branch antes do push", true);
+  if (force && !(await confirmBox("Push forçado?", `git push --force-with-lease (${st.head})\nSobrescreve o remoto se ninguém mais tiver enviado commits.`, "Forçar push"))) return;
+  const remote = S.remotes.includes("origin") ? "origin" : S.remotes[0];
+  return run(force ? "Push forçado" : "Push", () => git(st.upstream ? ["push", ...(force ? ["--force-with-lease"] : [])] : ["push", "-u", remote, st.head]));
+}
+
+$("#top").onclick = async (e) => {
+  const a = e.target.closest("[data-act]")?.dataset.act;
+  if (!S.repo || !a) return;
+  S.remotes = (await git(["remote"])).split("\n").filter(Boolean);
+  if (a === "fetch") run("Fetch", () => git(["fetch", "--all", "--prune", "--tags"]));
+  if (a === "pull") run("Pull", () => git(["pull", "--no-rebase"]));
+  if (a === "push") doPush();
+  if (a === "more") moreMenu(e);
+};
+$("#branchBtn").onclick = () => { S.tab = "branches"; renderTab(); setTimeout(() => $("#brQ")?.focus(), 50); };
+
+function moreMenu(e) {
+  menu(e, [
+    { label: "Abrir no VS Code", fn: () => invoke("open_in", { app: "code", path: S.repo }).catch(toast) },
+    { label: "Abrir no Explorer", fn: () => T.opener.openPath(S.repo) },
+    { label: "Abrir terminal aqui", fn: () => invoke("open_in", { app: "terminal", path: S.repo }).catch(toast) },
+    { label: "Abrir no GitHub", fn: async () => { const u = await webUrl(); if (u) T.opener.openUrl(u + "/tree/" + encodeURIComponent(S.st.head)); } },
+    { label: "Criar Pull Request", fn: () => openPR() },
+    "-",
+    { label: "Pull com rebase", fn: () => run("Pull --rebase", () => git(["pull", "--rebase"])) },
+    { label: "Push forçado (with lease)…", fn: () => doPush(true) },
+    { label: "Desfazer último commit (mantém alterações)", fn: async () => { if (await confirmBox("Desfazer último commit?", "git reset --soft HEAD~1 — as alterações voltam para o stage.", "Desfazer", false)) run("Desfazendo commit", () => git(["reset", "--soft", "HEAD~1"])); } },
+    "-",
+    { label: "Remotes…", fn: () => remotesDialog() },
+    { label: "Otimizar repositório (fsmonitor, commit-graph)", fn: () => run("Otimizando", async () => {
+      await git(["config", "core.fsmonitor", "true"]);
+      await git(["config", "core.untrackedCache", "true"]);
+      await git(["commit-graph", "write", "--reachable", "--changed-paths"]);
+    }) },
+    "-",
+    { label: "Verificar atualização do BLZR Git", fn: () => checkUpdate(true) },
+  ]);
+}
+
+async function remotesDialog() {
+  const out = (await git(["remote", "-v"])).split("\n").filter((l) => l.endsWith("(fetch)")).map((l) => l.split(/\s+/).slice(0, 2).join("  "));
+  const r = await dialog({ title: "Remotes", text: out.join("\n") || "Nenhum remote.", fields: [{ name: "n", label: "Nome", ph: "upstream" }, { name: "u", label: "URL (vazio = remover o remote com esse nome)" }], buttons: [{ id: "ok", label: "Salvar" }] });
+  if (!r?.n) return;
+  run(r.u ? "Adicionando remote" : "Removendo remote", () => git(r.u ? ["remote", "add", r.n, r.u] : ["remote", "remove", r.n]));
+}
+
+// ---------- atualização do app ----------
+async function checkUpdate(manual = false) {
+  try {
+    const u = await T.updater.check();
+    if (!u) { if (manual) toast("O BLZR Git está atualizado."); return; }
+    const b = $("#banner");
+    b.className = "info"; b.hidden = false;
+    b.innerHTML = `<b>BLZR Git ${esc(u.version)} disponível</b><span class="dim">${esc(u.body || "")}</span><span class="spacer"></span><button class="primary" id="doUpd">Atualizar e reiniciar</button>`;
+    $("#doUpd").onclick = async () => {
+      setStatus("Baixando atualização…", true); busy++;
+      await u.downloadAndInstall();
+      await T.process.relaunch();
+    };
+  } catch (e) { if (manual) toast("Atualização: " + e, true); }
+}
+
+// ---------- boot ----------
+window.addEventListener("unhandledrejection", (e) => toast(String(e.reason?.message || e.reason), true));
+window.addEventListener("error", (e) => toast(e.message, true));
+T.event.listen("repo-changed", () => { if (!busy) refresh(); });
+window.addEventListener("focus", () => refresh());
+document.addEventListener("keydown", (e) => {
+  if (e.ctrlKey && e.key >= "1" && e.key <= "5") { S.tab = ["changes", "history", "branches", "stash", "worktrees"][e.key - 1]; renderTab(); }
+  if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "p") $("#pushBtn").click();
+  if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "l") $("#pullBtn").click();
+});
+// fetch automático a cada 5 min (silencioso) para os contadores ↑↓ ficarem certos
+setInterval(() => { if (S.repo && !busy && !S.state) git(["fetch", "--all", "--prune", "--quiet"]).then(refresh, () => {}); }, 5 * 60 * 1000);
+setInterval(checkUpdate, 6 * 3600 * 1000);
+
+(async () => {
+  T.app.getVersion().then((v) => ($("#ver").textContent = "BLZR Git " + v));
+  git(["--version"], { cwd: "." }).catch(() => "").then((v) => v && ($("#ver").textContent += " · " + v.trim().replace("git version ", "git ")));
+  renderRepos();
+  if (S.repo && !S.repos.includes(S.repo)) S.repo = S.repos[0] || null;
+  await openRepo(S.repo);
+  setTimeout(checkUpdate, 3000);
+})();

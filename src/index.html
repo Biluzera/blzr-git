@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>BLZR Git</title>
+  <link rel="stylesheet" href="styles.css" />
+  <script type="module" src="main.js" defer></script>
+</head>
+<body>
+  <aside id="side">
+    <div class="brand">BLZR <b>Git</b></div>
+    <input id="repoFilter" placeholder="Filtrar repositórios" spellcheck="false" />
+    <div id="repoList"></div>
+    <div class="side-actions">
+      <button id="addRepo" title="Adicionar um repositório">+ Repo</button>
+      <button id="scanRepos" title="Adicionar todos os repositórios de uma pasta">+ Pasta</button>
+      <button id="cloneRepo">Clonar</button>
+    </div>
+  </aside>
+  <main>
+    <header id="top">
+      <div id="repoTitle"></div>
+      <button id="branchBtn" class="ghost"></button>
+      <span class="spacer"></span>
+      <button data-act="fetch" title="git fetch --all --prune">Fetch</button>
+      <button data-act="pull" id="pullBtn">Pull</button>
+      <button data-act="push" id="pushBtn">Push</button>
+      <button data-act="more" title="Mais ações">⋯</button>
+    </header>
+    <div id="banner" hidden></div>
+    <nav id="tabs">
+      <button data-tab="changes">Alterações <span id="changeCount"></span></button>
+      <button data-tab="history">Histórico</button>
+      <button data-tab="branches">Branches &amp; Tags</button>
+      <button data-tab="stash">Stash</button>
+      <button data-tab="worktrees">Worktrees</button>
+    </nav>
+    <section id="view"></section>
+    <footer id="statusbar"><span id="status"></span><span class="spacer"></span><span id="ver"></span></footer>
+  </main>
+  <div id="modal" hidden></div>
+  <div id="menu" hidden></div>
+  <div id="toasts"></div>
+</body>
+</html>

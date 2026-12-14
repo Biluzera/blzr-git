@@ -45,6 +45,8 @@ const saveRepos = () => {
   localStorage.groups = JSON.stringify(S.groups); localStorage.alias = JSON.stringify(S.alias);
 };
 
+// bytes vindos do Rust (blob, read_file): o IPC pode entregar ArrayBuffer ou lista de números; Uint8Array aceita os dois
+
 // ---------- git ----------
 async function git(args, { stdin = null, ok = [0], cwd = S.repo, full = false, seqEditor = null } = {}) {
   const r = await invoke("git", { cwd, args, stdin, seqEditor });
@@ -954,7 +956,7 @@ async function showConflict(it, pane, bar, current) {
   if (!current()) return;
   // fatal: arquivo fora de UTF-8 (ex.: Latin-1) não é regravado, senão os acentos se perdem; ignoreBOM mantém o BOM
   let text = null, notUtf8 = false;
-  if (buf) try { text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(buf); } catch { notUtf8 = true; }
+  if (buf) try { text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(new Uint8Array(buf)); } catch { notUtf8 = true; }
   const ours = () => run("Usando a minha versão", async () => { await git(["checkout", "--ours", "--", it.path]); await git(["add", "--", it.path]); });
   const theirs = () => run("Usando a versão deles", async () => { await git(["checkout", "--theirs", "--", it.path]); await git(["add", "--", it.path]); });
   bar.innerHTML = `<span class="path mono">${pathHtml(it.path)}</span><span class="spacer"></span>
@@ -1218,7 +1220,7 @@ const MIME = { svg: "image/svg+xml", jpg: "image/jpeg", ico: "image/x-icon" };
 let blobUrls = [];
 async function showImages(el, before, after, path, current) {
   const ext = path.split(".").pop().toLowerCase(), type = MIME[ext] || "image/" + ext;
-  const load = (spec) => spec && (spec.startsWith("file:") ? invoke("read_file", { path: spec.slice(5) }) : invoke("blob", { cwd: S.repo, spec })).then((b) => new Blob([b], { type })).catch(() => null);
+  const load = (spec) => spec && (spec.startsWith("file:") ? invoke("read_file", { path: spec.slice(5) }) : invoke("blob", { cwd: S.repo, spec })).then((b) => new Blob([new Uint8Array(b)], { type })).catch(() => null);
   const [a, b] = await Promise.all([load(before), load(after)]);
   if (!current()) return;
   blobUrls.forEach(URL.revokeObjectURL);

@@ -1,4 +1,4 @@
-<#
+﻿<#
   Gera um instalador versionado do BLZR Git e (opcional) publica no GitHub Releases,
   de onde o autoupdate do app baixa a nova versão.
 

@@ -808,31 +808,72 @@ async function commit(push) {
 
 // ---------- diff ----------
 // path define a linguagem do realce; diffs com vários arquivos (stash) trocam a linguagem a cada "diff --git"
-function renderDiff(el, d, { selectable = false, all = false, path = "" } = {}) {
+function renderDiff(el, d, opts = {}) {
+  const { selectable = false, all = false, path = "" } = opts;
+  el._redo = () => renderDiff(el, d, opts); // as opções do diff redesenham sem buscar de novo
+  el._refetch = opts.refetch;
+  const tools = `<div class="dtools">${[["split", "Lado a lado"], ["ws", "Ignorar espaços"], ["word", "Destacar palavras"]].map(([k, l]) => `<button class="sm tog ${DIFF[k] ? "on" : ""}" data-dopt="${k}">${l}</button>`).join("")}</div>`;
   if (d.binary) return (el.innerHTML = `<div class="note">Arquivo binário.</div>`);
-  if (!d.hunks.length) return (el.innerHTML = `<div class="note">${d.header.some((l) => l.startsWith("old mode")) ? "Só a permissão do arquivo mudou." : "Sem diferenças de conteúdo."}</div>`);
+  if (!d.hunks.length) return (el.innerHTML = tools + `<div class="note">${d.header.some((l) => l.startsWith("old mode")) ? "Só a permissão do arquivo mudou." : DIFF.ws ? "Só mudaram espaços em branco." : "Sem diferenças de conteúdo."}</div>`);
   const fileOf = (lines) => (lines.find((l) => l.startsWith("+++ b/")) || "").slice(6);
   let lang = langOf(path || fileOf(d.header));
-  let html = "", count = 0;
+  const hl = (t, span) => (span ? highlight(t.slice(0, span[0]), lang) + `<mark class="wd">${highlight(t.slice(span[0], span[1]), lang)}</mark>` + highlight(t.slice(span[1]), lang) : highlight(t, lang));
+  const cell = (cls, hi, li, oo, on, t, span) => `<div class="ln ${cls} ${S.lineSel.has(hi + ":" + li) ? "sel" : ""}" data-k="${hi}:${li}"><span class="n">${oo}</span><span class="n">${on}</span><span class="t"><span class="sg">${cls === "add" ? "+" : cls === "del" ? "-" : " "}</span>${hl(t, span)}</span></div>`;
+  const side = (cls, n, t, span) => `<div class="ln ${cls}"><span class="n">${n}</span><span class="t">${t == null ? "" : hl(t, span)}</span></div>`;
+  let html = tools, count = 0;
   d.hunks.forEach((h, hi) => {
     const m = h.header.match(/@@ -(\d+)(?:,\d+)? \+(\d+)/) || [0, 1, 1];
     let o = +m[1], n = +m[2];
-    html += `<div class="hunk"><div class="hh"><span class="spacer">${esc(h.header)}</span>${selectable ? hunkButtons(hi) : ""}</div>`;
-    for (let li = 0; li < h.lines.length; li++) {
-      if (!all && ++count > DIFF_LIMIT) break;
-      const l = h.lines[li].replace(/\r$/, ""), c = l[0];
-      if (l.startsWith("diff --git ")) { const f = l.split(" b/").pop(); lang = langOf(f); html += `<div class="fh">${esc(f)}</div>`; continue; }
-      const cls = c === "+" ? "add" : c === "-" ? "del" : c === "\\" ? "meta" : "ctx";
-      const on = cls === "add" || cls === "ctx" ? n++ : "", oo = cls === "del" || cls === "ctx" ? o++ : "";
-      const body = cls === "meta" ? esc(l) : `<span class="sg">${esc(c || " ")}</span>${highlight(l.slice(1), lang)}`;
-      html += `<div class="ln ${cls} ${S.lineSel.has(hi + ":" + li) ? "sel" : ""}" data-k="${hi}:${li}"><span class="n">${oo}</span><span class="n">${on}</span><span class="t">${body}</span></div>`;
+    html += `<div class="hunk ${DIFF.split ? "split" : ""}"><div class="hh"><span class="spacer">${esc(h.header)}</span>${selectable ? hunkButtons(hi) : ""}</div>`;
+    const L = h.lines.map((l) => l.replace(/\r$/, ""));
+    let li = 0;
+    while (li < L.length && (all || count < DIFF_LIMIT)) {
+      const l = L[li], c = l[0];
+      if (l.startsWith("diff --git ")) { const f = l.split(" b/").pop(); lang = langOf(f); html += `<div class="fh">${esc(f)}</div>`; li++; continue; }
+      if (c === "\\") { html += `<div class="ln meta"><span class="t">${esc(l)}</span></div>`; li++; continue; }
+      if (c !== "-" && c !== "+") {
+        html += DIFF.split ? `<div class="sbs">${side("ctx", o, l.slice(1))}${side("ctx", n, l.slice(1))}</div>` : cell("ctx", hi, li, o, n, l.slice(1));
+        o++; n++; li++; count++; continue;
+      }
+      // bloco de linhas removidas seguido das adicionadas: pares lado a lado e destaque do trecho que mudou
+      let j = li; while (j < L.length && L[j][0] === "-") j++;
+      let k = j; while (k < L.length && L[k][0] === "+") k++;
+      const dels = [], adds = [];
+      for (let x = li; x < j; x++) dels.push(x);
+      for (let x = j; x < k; x++) if (L[x][0] === "+") adds.push(x);
+      const spans = dels.map((x, p) => {
+        if (!DIFF.word || p >= adds.length) return null;
+        const a = L[x].slice(1), b = L[adds[p]].slice(1), [s0, ea, eb] = changedSpan(a, b);
+        // linha inteira mudou ou linhas iguais: sem destaque
+        return (s0 === 0 && ea === a.length && eb === b.length) || (ea === s0 && eb === s0) ? null : [[s0, ea], [s0, eb]];
+      });
+      if (DIFF.split) {
+        for (let p = 0; p < Math.max(dels.length, adds.length); p++) {
+          const dl = dels[p], al = adds[p];
+          html += `<div class="sbs">${dl != null ? side("del", o++, L[dl].slice(1), spans[p]?.[0]) : side("empty", "", null)}${al != null ? side("add", n++, L[al].slice(1), spans[p]?.[1]) : side("empty", "", null)}</div>`;
+        }
+      } else {
+        dels.forEach((x, p) => (html += cell("del", hi, x, o++, "", L[x].slice(1), spans[p]?.[0])));
+        adds.forEach((x, p) => (html += cell("add", hi, x, "", n++, L[x].slice(1), spans[p]?.[1])));
+      }
+      count += dels.length + adds.length;
+      li = k;
     }
     html += "</div>";
   });
-  if (!all && count > DIFF_LIMIT) html += `<div class="note"><button id="showAll">Mostrar diff inteiro (${count}+ linhas)</button></div>`;
+  if (!all && count >= DIFF_LIMIT) html += `<div class="note"><button id="showAll">Mostrar diff inteiro (${count}+ linhas)</button></div>`;
   el.innerHTML = html;
-  $("#showAll", el)?.addEventListener("click", () => renderDiff(el, d, { selectable, all: true, path }));
+  $("#showAll", el)?.addEventListener("click", () => renderDiff(el, d, { ...opts, all: true }));
 }
+// botões das opções do diff: valem para todos os diffs do app
+document.addEventListener("click", (e) => {
+  const b = e.target.closest("[data-dopt]"); if (!b) return;
+  const k = b.dataset.dopt, el = b.closest(".diff, #diffPane, #cDiff") || b.parentElement.parentElement;
+  DIFF[k] = !DIFF[k];
+  localStorage.diffOpts = JSON.stringify(DIFF);
+  // ignorar espaços muda o que o git devolve: busca de novo; o resto só redesenha
+  (k === "ws" || (k === "split" && el._refetch === showDiff)) && el._refetch ? el._refetch() : el._redo?.();
+});
 
 function hunkButtons(hi) {
   const a = S.sel.area;
@@ -871,18 +912,19 @@ async function showDiff() {
   try {
     out = it.untracked
       ? await git(["diff", "--no-index", "--no-ext-diff", "--", "/dev/null", it.path], { ok: [0, 1] })
-      : await git(["diff", "--no-ext-diff", "-M", ...(it.area === "staged" ? ["--cached"] : []), "--", ...paths]);
+      : await git(["diff", "--no-ext-diff", "-M", ...diffFlags(), ...(it.area === "staged" ? ["--cached"] : []), "--", ...paths]);
   } catch (e) { out = ""; toast(e.message, true); }
   if (seq !== diffSeq) return; // chegou um clique mais novo
   S.diff = parseDiff(out);
-  const selectable = !it.untracked && it.area !== "conflict";
+  // stage por linha só no diff unificado e sem "ignorar espaços" (o patch precisa bater com o arquivo de verdade)
+  const canSel = !it.untracked && it.area !== "conflict", selectable = canSel && !DIFF.ws && !DIFF.split;
   const drawBar = () => {
     const n = S.lineSel.size;
     bar.innerHTML = `<span class="path mono" title="${esc(it.path)}">${pathHtml(it.path)}</span>
-      ${n ? `<span class="dim">${n} linha(s)</span>${it.area === "unstaged" ? `<button class="sm" data-op="stage">Stage linhas</button><button class="sm" data-op="discard">Descartar linhas</button>` : `<button class="sm" data-op="unstage">Unstage linhas</button>`}<button class="sm" data-op="clear">Limpar</button>` : selectable ? `<span class="dim">clique nas linhas +/− para stage parcial</span>` : ""}`;
+      ${n ? `<span class="dim">${n} linha(s)</span>${it.area === "unstaged" ? `<button class="sm" data-op="stage">Stage linhas</button><button class="sm" data-op="discard">Descartar linhas</button>` : `<button class="sm" data-op="unstage">Unstage linhas</button>`}<button class="sm" data-op="clear">Limpar</button>` : selectable ? `<span class="dim">clique nas linhas +/− para stage parcial</span>` : canSel ? `<span class="dim">stage por linha: desligue "Lado a lado" e "Ignorar espaços"</span>` : ""}`;
   };
   drawBar();
-  renderDiff(pane, S.diff, { selectable, path: it.path });
+  renderDiff(pane, S.diff, { selectable, path: it.path, refetch: showDiff });
   let last = null;
   pane.onclick = (e) => {
     const b = e.target.closest("button[data-op]");
@@ -1106,10 +1148,10 @@ async function showCommit(c) {
       const after = f.s !== "D" ? `${c.sha}:${f.path}` : null;
       return showImages(el, before, after, f.path, () => my === seq);
     }
-    const out = await git(["diff", "--no-ext-diff", "-M", parent, c.sha, "--", ...(f.orig ? [f.orig, f.path] : [f.path])]);
+    const out = await git(["diff", "--no-ext-diff", "-M", ...diffFlags(), parent, c.sha, "--", ...(f.orig ? [f.orig, f.path] : [f.path])]);
     if (my !== seq || S.commit !== c) return;
     S.lineSel.clear();
-    renderDiff(el, parseDiff(out), { path: f.path });
+    renderDiff(el, parseDiff(out), { path: f.path, refetch: () => pick(i) });
   };
   box.onclick = (e) => { const r = e.target.closest("[data-f]"); if (r) pick(+r.dataset.f); };
   box.oncontextmenu = (e) => {
@@ -1149,7 +1191,7 @@ async function fileHistory(path, selectSha = null) {
     const c = list[i], my = ++seq, el = $("#fhDiff", p);
     if (IMG.test(c.path)) return showImages(el, c.s !== "A" ? `${c.sha}^:${c.orig || c.path}` : null, c.s !== "D" ? `${c.sha}:${c.path}` : null, c.path, () => my === seq);
     const d = await git(["show", "--format=", "--no-ext-diff", "-M", ...diffFlags(), c.sha, "--", ...(c.orig ? [c.orig, c.path] : [c.path])]).catch((e) => e.message);
-    if (my === seq) renderDiff(el, parseDiff(d), { path: c.path });
+    if (my === seq) renderDiff(el, parseDiff(d), { path: c.path, refetch: () => pick(i) });
   });
   pick(Math.max(0, list.findIndex((c) => c.sha === selectSha)));
   $("#fhList", p).focus();
@@ -1414,7 +1456,7 @@ async function viewStash() {
       run({ apply: "Aplicando stash", pop: "Pop", drop: "Descartando stash" }[o], () => git(["stash", o, s.ref]));
     };
     S.lineSel.clear();
-    renderDiff($("#stDiff"), parseDiff(await git(["stash", "show", "-p", "-u", "--no-ext-diff", s.ref])));
+    renderDiff($("#stDiff"), parseDiff(await git(["stash", "show", "-p", "-u", "--no-ext-diff", ...diffFlags(), s.ref])));
   };
 }
 
@@ -1571,7 +1613,7 @@ async function compareBranches(a, b) {
     const d = it.f
       ? await git(["diff", "--no-ext-diff", "-M", ...diffFlags(), `${a}...${b}`, "--", ...(it.f.orig ? [it.f.orig, it.f.path] : [it.f.path])])
       : await git(["show", "--format=", "--no-ext-diff", "-M", ...diffFlags(), it.c.sha]);
-    if (my === seq) renderDiff(el, parseDiff(d), { path: it.f?.path || "" });
+    if (my === seq) renderDiff(el, parseDiff(d), { path: it.f?.path || "", refetch: () => pick(k) });
   });
   $(".plist", p).focus();
   if (items.length) pick(0);

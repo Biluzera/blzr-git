@@ -277,3 +277,14 @@ button.loading::before { content: ""; position: absolute; left: 9px; top: 50%; w
 .ref.okb { color: var(--ok); border-color: var(--ok); }
 #view > .col > .pcols { flex: 1; min-height: 0; }
 .pmain.col { display: flex; flex-direction: column; }
+/* opções do diff */
+.dtools { position: sticky; top: 0; z-index: 3; display: flex; justify-content: flex-end; gap: 4px; padding: 4px 8px; background: var(--bg); border-bottom: 1px solid var(--line); font-family: var(--font, system-ui); }
+.dtools + .hunk .hh { top: 31px; }
+.hunk .hh { top: 31px; }
+button.tog { opacity: .6; } button.tog.on { opacity: 1; border-color: var(--acc); color: #fff; }
+mark.wd { background: rgba(255, 255, 255, .16); color: inherit; border-radius: 2px; }
+.ln.add mark.wd { background: rgba(63, 185, 80, .42); } .ln.del mark.wd { background: rgba(248, 81, 73, .42); }
+.sbs { display: flex; }
+.sbs > .ln { flex: 1; min-width: 0; width: 50%; }
+.sbs > .ln:first-child { border-right: 1px solid var(--line); }
+.ln.empty { background: repeating-linear-gradient(135deg, #ffffff05 0 6px, transparent 6px 12px); }

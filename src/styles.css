@@ -271,3 +271,9 @@ button.loading::before { content: ""; position: absolute; left: 9px; top: 50%; w
 .rb-row.squash, .rb-row.fixup { padding-left: 26px; }
 .pfoot { padding: 10px 14px; border-top: 1px solid var(--line); margin: 0; align-items: center; }
 .warnt { color: var(--warn); }
+/* pull requests */
+.ref.bad { color: var(--bad); border-color: var(--bad); }
+.ref.warn { color: var(--warn); border-color: var(--warn); }
+.ref.okb { color: var(--ok); border-color: var(--ok); }
+#view > .col > .pcols { flex: 1; min-height: 0; }
+.pmain.col { display: flex; flex-direction: column; }

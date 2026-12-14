@@ -560,7 +560,7 @@ function renderTab() {
   for (const b of $("#tabs").children) b.classList.toggle("on", b.dataset.tab === S.tab);
   if (!S.repo) return renderEmpty();
   if (!S.st) return;
-  ({ changes: viewChanges, history: viewHistory, branches: viewBranches, stash: viewStash, worktrees: viewWorktrees })[S.tab]();
+  ({ changes: viewChanges, history: viewHistory, branches: viewBranches, stash: viewStash, worktrees: viewWorktrees, prs: viewPRs })[S.tab]();
 }
 
 // ---------- Alterações ----------
@@ -1571,6 +1571,63 @@ async function compareBranches(a, b) {
   if (items.length) pick(0);
 }
 
+// ---------- Pull Requests (gh com o login do PC) ----------
+async function repoSlug() {
+  const remote = S.remotes.includes("origin") ? "origin" : S.remotes[0];
+  return remote ? ghSlug(await git(["remote", "get-url", remote]).catch(() => "")) : null;
+}
+async function ghRun(args, cwd = null) {
+  const r = await invoke("gh", { args, cwd });
+  if (r.code) throw new Error(/auth login|not logged/i.test(r.stderr) ? "O GitHub CLI não está logado. Rode no terminal: gh auth login" : r.stderr.trim() || "gh falhou");
+  return r.stdout;
+}
+function checksBadge(list) {
+  if (!list?.length) return "";
+  const st = (x) => x.conclusion || x.state || "";
+  if (list.some((x) => ["FAILURE", "ERROR", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED"].includes(st(x)))) return `<span class="ref bad" title="CI falhou">✗ CI</span>`;
+  if (list.some((x) => (x.status && x.status !== "COMPLETED") || st(x) === "PENDING")) return `<span class="ref warn" title="CI rodando">● CI</span>`;
+  return `<span class="ref okb" title="CI passou">✓ CI</span>`;
+}
+const REVIEW = { APPROVED: ["aprovado", "okb"], CHANGES_REQUESTED: ["pediram mudanças", "bad"], REVIEW_REQUIRED: ["aguardando review", ""] };
+let prState = "open";
+async function viewPRs() {
+  const seq = renderSeq, v = $("#view");
+  v.innerHTML = `<div class="col grow"><div class="bar"><select id="prState">${Object.entries({ open: "Abertos", merged: "Mergeados", closed: "Fechados", all: "Todos" }).map(([k, l]) => `<option value="${k}" ${k === prState ? "selected" : ""}>${l}</option>`).join("")}</select>
+      <span class="spacer"></span><button id="prRef">Atualizar</button><button id="prNew" class="primary">Criar PR de ${esc(S.st.head)}</button></div>
+    <div class="pcols"><div class="pside"><div class="plist" id="prList"><div class="note">Carregando PRs…</div></div></div>
+    <div class="col pmain"><div class="bar" id="prBar"></div><div class="diff" id="prDiff"><div class="note">Selecione um PR.</div></div></div></div></div>`;
+  $("#prState").onchange = (e) => { prState = e.target.value; viewPRs(); };
+  $("#prRef").onclick = viewPRs;
+  $("#prNew").onclick = () => openPR();
+  const slug = await repoSlug();
+  if (seq !== renderSeq) return;
+  if (!slug) return ($("#prList").innerHTML = `<div class="note">O remote deste repositório não é do GitHub.</div>`);
+  let list;
+  try { list = JSON.parse(await ghRun(["pr", "list", "-R", slug, "--state", prState, "--limit", "60", "--json", "number,title,author,headRefName,baseRefName,isDraft,updatedAt,statusCheckRollup,reviewDecision,url,state"])); }
+  catch (e) { if (seq === renderSeq) $("#prList").innerHTML = `<div class="note err">${esc(e.message)}</div>`; return; }
+  if (seq !== renderSeq) return;
+  if (!list.length) return ($("#prList").innerHTML = `<div class="note">Nenhum PR ${{ open: "aberto", merged: "mergeado", closed: "fechado", all: "" }[prState]}.</div>`);
+  $("#prList").innerHTML = list.map((r, i) => {
+    const rv = REVIEW[r.reviewDecision], at = Date.parse(r.updatedAt) / 1000;
+    return `<div class="prow" data-i="${i}"><div class="cl1"><span class="mono dim">#${r.number}</span>${r.isDraft ? `<span class="ref">rascunho</span>` : ""}${r.state !== "OPEN" ? `<span class="ref">${r.state === "MERGED" ? "mergeado" : "fechado"}</span>` : ""}<span class="cmsg">${esc(r.title)}</span>${checksBadge(r.statusCheckRollup)}${rv ? `<span class="ref ${rv[1]}">${rv[0]}</span>` : ""}</div>
+      <div class="cfoot"><img class="av" src="https://github.com/${encodeURIComponent(r.author.login)}.png?size=40" alt=""><b>${esc(r.author.name || r.author.login)}</b> · <span class="mono">${esc(r.headRefName)} → ${esc(r.baseRefName)}</span> · ${ago(at)}</div></div>`;
+  }).join("");
+  let my = 0;
+  const pick = navList($("#prList"), list.length, async (i) => {
+    const r = list[i], n = ++my;
+    $("#prBar").innerHTML = `<b>#${r.number}</b><span class="cmsg">${esc(r.title)}</span><span class="spacer"></span>
+      ${r.state === "OPEN" ? `<button class="sm primary" data-p="co">Checkout</button>` : ""}<button class="sm" data-p="web">Abrir no GitHub</button>`;
+    $("#prBar").onclick = (e) => {
+      if (e.target.dataset.p === "web") T.opener.openUrl(r.url);
+      if (e.target.dataset.p === "co") run(`Checkout do PR #${r.number}`, () => ghRun(["pr", "checkout", String(r.number), "-R", slug], S.repo));
+    };
+    $("#prDiff").innerHTML = `<div class="note">Carregando diff…</div>`;
+    const d = await ghRun(["pr", "diff", String(r.number), "-R", slug]).catch((e) => e.message);
+    if (n === my && seq === renderSeq) renderDiff($("#prDiff"), parseDiff(d));
+  });
+  pick(0);
+}
+
 // ---------- remoto ----------
 async function webUrl() {
   const remote = S.remotes.includes("origin") ? "origin" : S.remotes[0];
@@ -1721,7 +1778,7 @@ window.addEventListener("error", (e) => toast(e.message, true));
 T.event.listen("repo-changed", () => { if (!busy) refresh(); });
 window.addEventListener("focus", () => { refresh(); scanRepos(); });
 document.addEventListener("keydown", (e) => {
-  if (e.ctrlKey && e.key >= "1" && e.key <= "5") { S.tab = ["changes", "history", "branches", "stash", "worktrees"][e.key - 1]; renderTab(); }
+  if (e.ctrlKey && e.key >= "1" && e.key <= "6") { S.tab = ["changes", "history", "branches", "stash", "worktrees", "prs"][e.key - 1]; renderTab(); }
   if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "p") $("#pushBtn").click();
   if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "l") $("#pullBtn").click();
 });

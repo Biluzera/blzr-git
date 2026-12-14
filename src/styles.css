@@ -297,3 +297,13 @@ mark.wd { background: rgba(255, 255, 255, .16); color: inherit; border-radius: 2
 .imgstack.swipe > img.top { clip-path: inset(0 0 0 var(--v)); }
 .imgstack.onion > img.top { opacity: var(--o); }
 .imgslider { width: 100%; }
+/* paleta de comandos */
+#modal.top { align-items: flex-start; padding-top: 12vh; }
+.pal { width: 620px; max-width: 92vw; background: var(--bg2); border: 1px solid var(--line); border-radius: 10px; box-shadow: 0 18px 50px #000a; overflow: hidden; }
+.pal input { width: 100%; border: none; border-bottom: 1px solid var(--line); border-radius: 0; padding: 12px 14px; font-size: 14px; background: transparent; }
+#palList { max-height: 52vh; overflow: auto; padding: 4px 0; }
+.pi { display: flex; align-items: center; gap: 10px; padding: 7px 14px; cursor: pointer; }
+.pi .grow { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pi .pg { width: 84px; flex: none; color: var(--dim); font-size: 11px; text-transform: uppercase; letter-spacing: .5px; }
+.pi .dim { max-width: 40%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; }
+.pi.on, .pi:hover { background: var(--sel); }

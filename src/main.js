@@ -369,7 +369,7 @@ async function cloneDialog() {
   const m = $("#modal");
   let list = JSON.parse(localStorage.ghRepos || "null"), picked = null, error = "", loading = false;
   // padrão: a pasta onde já estão os seus repositórios (ex.: D:\GitHub)
-  let parent = localStorage.cloneParent || (S.repos[0] ? norm(S.repos[0]).replace(/\\[^\\]+$/, "") : "");
+  let parent = SET.cloneDir || localStorage.cloneParent || (S.repos[0] ? norm(S.repos[0]).replace(/\\[^\\]+$/, "") : "");
   const cloned = await clonedSlugs();
   m.innerHTML = `<div class="dlg wide"><h3>Clonar repositório</h3>
     <div class="row"><input id="clQ" placeholder="Filtrar seus repositórios do GitHub, ou colar uma URL" spellcheck="false" /><button id="clRef" title="Buscar de novo na sua conta do GitHub">Atualizar</button></div>
@@ -1445,6 +1445,10 @@ async function checkout(target, extra = [], create = false) {
 }
 
 // ---------- Stash ----------
+async function newStash() {
+  const r = await dialog({ title: "Novo stash", fields: [{ name: "m", label: "Mensagem" }, { name: "u", label: "Incluir arquivos novos (untracked)", type: "check", value: true }, { name: "s", label: "Só o que está em stage", type: "check" }], buttons: [{ id: "ok", label: "Guardar" }] });
+  if (r) run("Stash", () => git(["stash", "push", ...(r.u ? ["-u"] : []), ...(r.s ? ["--staged"] : []), ...(r.m ? ["-m", r.m] : [])]));
+}
 async function viewStash() {
   const seq = renderSeq;
   const out = await git(["stash", "list", "--format=%gd%x1f%s%x1f%ct"]);
@@ -1454,10 +1458,7 @@ async function viewStash() {
       <div class="list" id="stList">${list.map((s, i) => `<div class="item" data-i="${i}"><span class="mono dim">${esc(s.ref)}</span><span class="grow">${esc(s.msg)}</span><span class="when">${ago(s.at)}</span></div>`).join("") || `<div class="empty">Nenhum stash.</div>`}</div></div>
     <div class="gutter" data-axis="x" data-var="--left-w" data-min="220" data-max="1400"></div>
     <div class="col grow"><div class="bar" id="stBar"></div><div class="diff" id="stDiff"><div class="note">Selecione um stash.</div></div></div>`;
-  $("#newStash").onclick = async () => {
-    const r = await dialog({ title: "Novo stash", fields: [{ name: "m", label: "Mensagem" }, { name: "u", label: "Incluir arquivos novos (untracked)", type: "check", value: true }, { name: "s", label: "Só o que está em stage", type: "check" }], buttons: [{ id: "ok", label: "Guardar" }] });
-    if (r) run("Stash", () => git(["stash", "push", ...(r.u ? ["-u"] : []), ...(r.s ? ["--staged"] : []), ...(r.m ? ["-m", r.m] : [])]));
-  };
+  $("#newStash").onclick = newStash;
   $("#stList").onclick = async (e) => {
     const el = e.target.closest(".item"); if (!el) return;
     const s = list[el.dataset.i];
@@ -1784,6 +1785,7 @@ function moreMenu(e) {
     { label: "Remotes…", fn: () => remotesDialog() },
     { label: "Otimizar repositório (fsmonitor, commit-graph)", fn: optimizeRepo },
     "-",
+    { label: "Configurações… (Ctrl+,)", fn: settingsDialog },
     { label: "Verificar atualização do BLZR Git", fn: () => checkUpdate(true) },
   ]);
 }
@@ -1818,6 +1820,84 @@ async function remotesDialog() {
   run(r.u ? "Adicionando remote" : "Removendo remote", () => git(r.u ? ["remote", "add", r.n, r.u] : ["remote", "remove", r.n]));
 }
 
+// ---------- configurações ----------
+async function settingsDialog() {
+  const cfg = async (k, scope) => (await git(["config", scope, "--get", k], { ok: [0, 1], cwd: S.repo || "." }).catch(() => "")).trim();
+  const [gn, ge, ln, le] = S.repo ? await Promise.all([cfg("user.name", "--global"), cfg("user.email", "--global"), cfg("user.name", "--local"), cfg("user.email", "--local")]) : ["", "", "", ""];
+  const fields = [
+    { name: "fetchMin", label: "Fetch automático a cada (minutos, 0 desliga)", value: String(SET.fetchMin) },
+    { name: "fetchAll", label: "Buscar também os outros repositórios da lista", type: "check", value: SET.fetchAll },
+    { name: "notify", label: "Avisar quando chegar commit novo no remoto", type: "check", value: SET.notify },
+    { name: "cloneDir", label: "Pasta padrão para clonar", value: SET.cloneDir, ph: "D:\\GitHub" },
+  ];
+  if (S.repo) fields.push(
+    { name: "name", label: `Nome do autor só em ${label(S.repo)} (vazio = global: ${gn || "não definido"})`, value: ln, ph: gn },
+    { name: "email", label: `E-mail do autor só em ${label(S.repo)} (vazio = global: ${ge || "não definido"})`, value: le, ph: ge },
+  );
+  const r = await dialog({ title: "Configurações", fields, buttons: [{ id: "ok", label: "Salvar" }] });
+  if (!r) return;
+  Object.assign(SET, { fetchMin: Math.max(0, +r.fetchMin || 0), fetchAll: r.fetchAll, notify: r.notify, cloneDir: r.cloneDir });
+  saveSet(); scheduleFetch();
+  if (!S.repo) return toast("Configurações salvas");
+  // identidade do git só deste repositório (config local); vazio remove e volta a valer a global
+  run("Salvando configurações", async () => {
+    for (const [k, v, old] of [["user.name", r.name, ln], ["user.email", r.email, le]]) {
+      if (v === old) continue;
+      await git(v ? ["config", k, v] : ["config", "--unset", k], { ok: [0, 5] });
+    }
+  });
+}
+
+// ---------- paleta de comandos (Ctrl+K) ----------
+async function palette() {
+  if (!$("#modal").hidden) return;
+  const go = (tab) => () => { S.tab = tab; renderTab(); };
+  const cmds = [
+    ...S.repos.map((r) => ({ g: "Repositório", l: label(r), sub: r, fn: () => openRepo(r) })),
+    ...Object.entries({ changes: "Alterações", history: "Histórico", branches: "Branches & Tags", stash: "Stash", worktrees: "Worktrees", prs: "Pull Requests" }).map(([k, l]) => ({ g: "Aba", l, fn: go(k) })),
+  ];
+  if (S.repo) cmds.push(
+    { g: "Ação", l: "Fetch", fn: doFetch }, { g: "Ação", l: "Pull", fn: () => doPull() }, { g: "Ação", l: "Pull com rebase", fn: () => doPull(true) },
+    { g: "Ação", l: "Push", fn: () => doPush() }, { g: "Ação", l: "Push forçado (with lease)", fn: () => doPush(true) },
+    { g: "Ação", l: "Nova branch", fn: () => newBranch() }, { g: "Ação", l: "Nova tag", fn: () => createTag("HEAD") }, { g: "Ação", l: "Novo stash", fn: newStash },
+    { g: "Ação", l: "Histórico de operações (desfazer)", fn: reflogPanel }, { g: "Ação", l: "Criar Pull Request", fn: () => openPR() },
+    { g: "Ação", l: "Otimizar repositório", fn: optimizeRepo }, { g: "Ação", l: "Remotes", fn: remotesDialog },
+    { g: "Abrir", l: "Abrir no VS Code", fn: () => invoke("open_in", { app: "code", path: S.repo }).catch(toast) },
+    { g: "Abrir", l: "Abrir no Explorer", fn: () => T.opener.openPath(S.repo) },
+    { g: "Abrir", l: "Abrir terminal aqui", fn: () => invoke("open_in", { app: "terminal", path: S.repo }).catch(toast) },
+    { g: "Abrir", l: "Abrir no GitHub", fn: async () => { const u = await webUrl(); if (u) T.opener.openUrl(u); } },
+  );
+  cmds.push({ g: "App", l: "Configurações", fn: settingsDialog }, { g: "App", l: "Clonar repositório", fn: cloneDialog }, { g: "App", l: "Verificar atualização", fn: () => checkUpdate(true) });
+  if (S.repo) {
+    const br = (await git(["for-each-ref", "--sort=-committerdate", "--format=%(refname:short)", "refs/heads"]).catch(() => "")).split("\n").filter(Boolean);
+    for (const b of br) if (b !== S.st.head) cmds.push({ g: "Branch", l: `Checkout ${b}`, fn: () => checkout(b) }, { g: "Branch", l: `Comparar ${b} com ${S.st.head}`, fn: () => compareBranches(S.st.head, b) });
+  }
+  const m = $("#modal");
+  m.innerHTML = `<div class="pal"><input id="palQ" placeholder="Digite um comando, repositório ou branch…" spellcheck="false" /><div id="palList"></div></div>`;
+  m.hidden = false; m.classList.add("top");
+  const q = $("#palQ"), list = $("#palList");
+  let shown = [], cur = 0;
+  const close = () => { m.hidden = true; m.innerHTML = ""; m.classList.remove("top"); m.onmousedown = null; document.removeEventListener("keydown", onKey, true); };
+  const draw = () => {
+    const words = q.value.toLowerCase().split(/\s+/).filter(Boolean);
+    shown = cmds.filter((c) => { const t = `${c.g} ${c.l} ${c.sub || ""}`.toLowerCase(); return words.every((w) => t.includes(w)); }).slice(0, 50);
+    cur = Math.min(cur, Math.max(0, shown.length - 1));
+    list.innerHTML = shown.map((c, i) => `<div class="pi ${i === cur ? "on" : ""}" data-i="${i}"><span class="pg">${esc(c.g)}</span><span class="grow">${esc(c.l)}</span>${c.sub ? `<span class="dim mono">${esc(c.sub)}</span>` : ""}</div>`).join("") || `<div class="note">Nada encontrado.</div>`;
+    list.querySelector(".on")?.scrollIntoView({ block: "nearest" });
+  };
+  const exec = (c) => { close(); c?.fn(); };
+  const onKey = (e) => {
+    if (e.key === "Escape") { e.stopPropagation(); close(); }
+    else if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); cur = (cur + (e.key === "ArrowDown" ? 1 : -1) + shown.length) % Math.max(1, shown.length); draw(); }
+    else if (e.key === "Enter") { e.preventDefault(); exec(shown[cur]); }
+  };
+  document.addEventListener("keydown", onKey, true);
+  q.oninput = () => { cur = 0; draw(); };
+  list.onclick = (e) => { const i = e.target.closest("[data-i]")?.dataset.i; if (i != null) exec(shown[i]); };
+  m.onmousedown = (e) => { if (e.target === m) close(); };
+  draw(); q.focus();
+}
+
 // ---------- atualização do app ----------
 async function checkUpdate(manual = false) {
   try {
@@ -1843,6 +1923,8 @@ document.addEventListener("keydown", (e) => {
   if (e.ctrlKey && e.key >= "1" && e.key <= "6") { S.tab = ["changes", "history", "branches", "stash", "worktrees", "prs"][e.key - 1]; renderTab(); }
   if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "p") $("#pushBtn").click();
   if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "l") $("#pullBtn").click();
+  if (e.ctrlKey && !e.shiftKey && e.key.toLowerCase() === "k") { e.preventDefault(); palette(); }
+  if (e.ctrlKey && e.key === ",") { e.preventDefault(); settingsDialog(); }
 });
 // fetch automático (intervalo nas Configurações) para os contadores ↑↓ ficarem certos
 scheduleFetch();

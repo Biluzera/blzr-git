@@ -1,4 +1,5 @@
 import { parseDiff, partialPatch } from "./patch.js";
+import { highlight, langOf } from "./highlight.js";
 const T = window.__TAURI__;
 const invoke = T.core.invoke;
 const $ = (s, el = document) => el.querySelector(s);
@@ -426,9 +427,12 @@ async function commit(push) {
 }
 
 // ---------- diff ----------
-function renderDiff(el, d, { selectable = false, all = false } = {}) {
+// path define a linguagem do realce; diffs com vários arquivos (stash) trocam a linguagem a cada "diff --git"
+function renderDiff(el, d, { selectable = false, all = false, path = "" } = {}) {
   if (d.binary) return (el.innerHTML = `<div class="note">Arquivo binário.</div>`);
   if (!d.hunks.length) return (el.innerHTML = `<div class="note">${d.header.some((l) => l.startsWith("old mode")) ? "Só a permissão do arquivo mudou." : "Sem diferenças de conteúdo."}</div>`);
+  const fileOf = (lines) => (lines.find((l) => l.startsWith("+++ b/")) || "").slice(6);
+  let lang = langOf(path || fileOf(d.header));
   let html = "", count = 0;
   d.hunks.forEach((h, hi) => {
     const m = h.header.match(/@@ -(\d+)(?:,\d+)? \+(\d+)/) || [0, 1, 1];
@@ -437,15 +441,17 @@ function renderDiff(el, d, { selectable = false, all = false } = {}) {
     for (let li = 0; li < h.lines.length; li++) {
       if (!all && ++count > DIFF_LIMIT) break;
       const l = h.lines[li].replace(/\r$/, ""), c = l[0];
+      if (l.startsWith("diff --git ")) { const f = l.split(" b/").pop(); lang = langOf(f); html += `<div class="fh">${esc(f)}</div>`; continue; }
       const cls = c === "+" ? "add" : c === "-" ? "del" : c === "\\" ? "meta" : "ctx";
       const on = cls === "add" || cls === "ctx" ? n++ : "", oo = cls === "del" || cls === "ctx" ? o++ : "";
-      html += `<div class="ln ${cls} ${S.lineSel.has(hi + ":" + li) ? "sel" : ""}" data-k="${hi}:${li}"><span class="n">${oo}</span><span class="n">${on}</span><span class="t">${esc(l)}</span></div>`;
+      const body = cls === "meta" ? esc(l) : `<span class="sg">${esc(c || " ")}</span>${highlight(l.slice(1), lang)}`;
+      html += `<div class="ln ${cls} ${S.lineSel.has(hi + ":" + li) ? "sel" : ""}" data-k="${hi}:${li}"><span class="n">${oo}</span><span class="n">${on}</span><span class="t">${body}</span></div>`;
     }
     html += "</div>";
   });
   if (!all && count > DIFF_LIMIT) html += `<div class="note"><button id="showAll">Mostrar diff inteiro (${count}+ linhas)</button></div>`;
   el.innerHTML = html;
-  $("#showAll", el)?.addEventListener("click", () => renderDiff(el, d, { selectable, all: true }));
+  $("#showAll", el)?.addEventListener("click", () => renderDiff(el, d, { selectable, all: true, path }));
 }
 
 function hunkButtons(hi) {
@@ -487,7 +493,7 @@ async function showDiff() {
       ${n ? `<span class="dim">${n} linha(s)</span>${it.area === "unstaged" ? `<button class="sm" data-op="stage">Stage linhas</button><button class="sm" data-op="discard">Descartar linhas</button>` : `<button class="sm" data-op="unstage">Unstage linhas</button>`}<button class="sm" data-op="clear">Limpar</button>` : selectable ? `<span class="dim">clique nas linhas +/− para stage parcial</span>` : ""}`;
   };
   drawBar();
-  renderDiff(pane, S.diff, { selectable });
+  renderDiff(pane, S.diff, { selectable, path: it.path });
   let last = null;
   pane.onclick = (e) => {
     const b = e.target.closest("button[data-op]");
@@ -622,7 +628,7 @@ async function showCommit(c) {
     const f = fl[r.dataset.f];
     const out = await git(["diff", "--no-ext-diff", "-M", parent, c.sha, "--", ...(f.orig ? [f.orig, f.path] : [f.path])]);
     S.lineSel.clear();
-    renderDiff($("#cDiff"), parseDiff(out));
+    renderDiff($("#cDiff"), parseDiff(out), { path: f.path });
   };
 }
 

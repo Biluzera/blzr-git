@@ -89,17 +89,21 @@ main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 #commitBox .row button { flex: 1; }
 
 /* diff */
-.diff { flex: 1; overflow: auto; font: 12px/1.5 var(--mono); user-select: text; }
+.diff { flex: 1; overflow-y: auto; overflow-x: hidden; font: 12px/1.55 var(--mono); user-select: text; }
 .hunk { border-bottom: 1px solid var(--line); }
-.hh { position: sticky; top: 0; display: flex; align-items: center; gap: 8px; padding: 2px 10px; background: #1d2433; color: var(--dim); user-select: none; }
-.ln { display: flex; white-space: pre; min-width: max-content; }
+.hh { position: sticky; top: 0; z-index: 1; display: flex; align-items: center; gap: 8px; padding: 2px 10px; background: #1d2433; color: var(--dim); user-select: none; }
+.fh { padding: 6px 10px; background: var(--bg3); color: var(--fg); font-weight: 600; border-top: 1px solid var(--line); }
+/* linhas quebram na largura do painel (sem rolagem lateral) */
+.ln { display: flex; white-space: pre-wrap; color: #c9d1d9; }
 .ln .n { width: 46px; flex: none; text-align: right; padding-right: 8px; color: #555d6c; user-select: none; }
-.ln .t { padding-left: 6px; }
-.ln.add { background: #12261a; } .ln.add .t { color: #9be9a8; }
-.ln.del { background: #2c1517; } .ln.del .t { color: #ffaba8; }
+.ln .t { flex: 1; min-width: 0; padding-left: 4px; overflow-wrap: anywhere; }
+.ln .sg { display: inline-block; width: 14px; color: #555d6c; user-select: none; }
+.ln.add { background: rgba(46, 160, 67, .15); } .ln.add .n { background: rgba(46, 160, 67, .22); } .ln.add .sg { color: #3fb950; }
+.ln.del { background: rgba(248, 81, 73, .15); } .ln.del .n { background: rgba(248, 81, 73, .22); } .ln.del .sg { color: #f85149; }
 .ln.add, .ln.del { cursor: pointer; }
-.ln.sel { box-shadow: inset 3px 0 var(--acc); filter: brightness(1.5); }
+.ln.sel { box-shadow: inset 3px 0 var(--acc); background: rgba(79, 140, 255, .25); }
 .ln.meta .t { color: var(--dim); font-style: italic; }
+.hk { color: #ff7b72; } .hs { color: #a5d6ff; } .hn { color: #79c0ff; } .hf { color: #d2a8ff; } .hc { color: #8b949e; font-style: italic; }
 .note { padding: 14px; color: var(--dim); }
 
 /* history */

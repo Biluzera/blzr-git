@@ -60,7 +60,7 @@ Write-Host "Instalador: $out\$name" -ForegroundColor Green
 
 if ($NoPublish) { return }
 git add package.json src-tauri/tauri.conf.json src-tauri/Cargo.toml src-tauri/Cargo.lock
-git commit -m "chore(blzr-git): release v$Version"
+if (git status --porcelain) { git commit -m "chore(blzr-git): release v$Version" }
 git tag "v$Version"
 git push
 git push origin "v$Version"

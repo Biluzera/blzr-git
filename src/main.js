@@ -975,7 +975,9 @@ async function loadLog() {
   try {
     const args = ["log", "--topo-order", `--format=${LOG_FMT}`, `--skip=${S.log.length}`, `-n${PAGE}`];
     if (S.logAll) args.push("--all");
-    if (S.logQuery) args.push("-i", `--grep=${S.logQuery}`);
+    const q = logSearch(S.logQuery); // autor:, arquivo:, desde:, ate: e texto da mensagem
+    args.push(...q.args);
+    if (q.paths.length) args.push("--", ...q.paths);
     const out = await git(args, { ok: [0, 128] }); // 128 = repo sem commits
     const rows = out.split("\x1e").map((r) => r.replace(/^\n/, "")).filter(Boolean).map((r) => {
       const [sha, parents, author, at, refs, email, subject] = r.split("\x1f");
@@ -1028,14 +1030,18 @@ async function viewHistory() {
   if (S.logStale) { S.log = []; S.logDone = false; S.logStale = false; }
   if (!$("#logList", v)) {
     v.innerHTML = `<div class="col" id="histLeft">
-        <div class="bar"><input id="logQ" placeholder="Buscar na mensagem (Enter)" spellcheck="false" />
+        <div class="bar"><input id="logQ" placeholder="Buscar (Enter): texto  autor:  arquivo:  desde:7d  ate:01/12/26" spellcheck="false"
+          title="Termos combinados (todos precisam bater):&#10;texto solto: procura na mensagem&#10;autor:rafael&#10;arquivo:cdn/icons (caminho ou pasta)&#10;desde:7d / 2s / 3m / 1a ou desde:01/12/26&#10;ate:15/12/26&#10;Esc limpa" />
           <label class="dim"><input type="checkbox" id="logAll" /> Todas as branches</label></div>
         <div id="pendBar"></div>
         <div id="logList" class="vlist"></div></div>
       <div class="gutter" data-axis="x" data-var="--hist-w" data-min="300" data-max="1600"></div>
       <div class="col grow" id="commitPane"><div class="note">Selecione um commit.</div></div>`;
     $("#logQ").value = S.logQuery; $("#logAll").checked = S.logAll;
-    $("#logQ").onkeydown = (e) => { if (e.key === "Enter") { S.logQuery = e.target.value.trim(); S.log = []; S.logDone = false; viewHistory(); } };
+    $("#logQ").onkeydown = (e) => {
+      if (e.key === "Escape" && e.target.value) { e.stopPropagation(); e.target.value = ""; }
+      if (e.key === "Enter" || (e.key === "Escape" && S.logQuery)) { S.logQuery = e.target.value.trim(); S.log = []; S.logDone = false; viewHistory(); }
+    };
     $("#logAll").onchange = (e) => { S.logAll = e.target.checked; S.log = []; S.logDone = false; viewHistory(); };
     const list = $("#logList");
     list.onclick = (e) => { const c = S.log[e.target.closest(".vrow")?.dataset.i]; if (c) { S.commit = c; drawLog(); showCommit(c); } };

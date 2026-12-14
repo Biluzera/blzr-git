@@ -34,7 +34,14 @@ button:disabled { opacity: .5; cursor: default; }
 
 /* sidebar */
 #side { width: 240px; display: flex; flex-direction: column; background: var(--bg2); border-right: 1px solid var(--line); }
-.brand { padding: 14px 14px 10px; font-size: 16px; letter-spacing: .5px; }
+.brand { display: flex; align-items: center; gap: 8px; padding: 10px 10px 8px 12px; font-size: 16px; letter-spacing: .5px; }
+.brand img { width: 30px; height: 30px; }
+.grp { display: flex; align-items: center; gap: 6px; padding: 7px 12px 5px; font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .6px; color: var(--dim); cursor: pointer; border-top: 1px solid var(--line); }
+.grp:hover { color: var(--fg); }
+.grp.loose { cursor: default; }
+.grp.drop { background: var(--sel); color: var(--fg); }
+.grp .car { width: 10px; }
+.grp .grow { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .brand b { color: var(--acc); }
 #repoFilter { margin: 0 10px 8px; }
 #repoList { flex: 1; overflow: auto; }

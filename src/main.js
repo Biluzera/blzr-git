@@ -23,7 +23,14 @@ const S = {
   pending: [], pendingKey: "", // commits locais ainda não enviados (mais novo primeiro)
   remotes: [],
 };
-const saveRepos = () => { localStorage.repos = JSON.stringify(S.repos); localStorage.repo = S.repo || ""; };
+// pastas e apelidos são só visuais: nada disso toca no git
+S.groups = JSON.parse(localStorage.groups || "[]"); // [{ name, open, repos: [caminho] }]
+S.alias = JSON.parse(localStorage.alias || "{}"); // caminho -> apelido
+const label = (r) => S.alias[r] || base(r);
+const saveRepos = () => {
+  localStorage.repos = JSON.stringify(S.repos); localStorage.repo = S.repo || "";
+  localStorage.groups = JSON.stringify(S.groups); localStorage.alias = JSON.stringify(S.alias);
+};
 
 // ---------- git ----------
 async function git(args, { stdin = null, ok = [0], cwd = S.repo, full = false } = {}) {
@@ -142,23 +149,92 @@ function pathHtml(p) {
 // ---------- repos ----------
 function renderRepos() {
   const q = $("#repoFilter").value.toLowerCase();
-  $("#repoList").innerHTML = S.repos
-    .filter((r) => r.toLowerCase().includes(q))
-    .map((r) => `<div class="repo ${r === S.repo ? "on" : ""}" data-r="${esc(r)}">${esc(base(r))}<small>${r === S.repo && S.st ? "⎇ " + esc(S.st.head) : esc(r)}</small></div>`)
-    .join("");
+  const match = (r) => !q || label(r).toLowerCase().includes(q) || r.toLowerCase().includes(q);
+  const sub = (r) => (r === S.repo && S.st ? "⎇ " + S.st.head : S.alias[r] ? base(r) : r);
+  const item = (r) => `<div class="repo ${r === S.repo ? "on" : ""}" draggable="true" data-r="${esc(r)}" title="${esc(r)}">${esc(label(r))}<small>${esc(sub(r))}</small></div>`;
+  const grouped = new Set(S.groups.flatMap((g) => g.repos));
+  let html = S.groups.map((g, gi) => {
+    const list = g.repos.filter((r) => S.repos.includes(r) && match(r));
+    if (q && !list.length) return "";
+    const open = g.open || !!q;
+    return `<div class="grp" data-g="${gi}"><span class="car">${open ? "▾" : "▸"}</span><span class="grow">${esc(g.name)}</span><span class="dim">${list.length}</span></div>${open ? list.map(item).join("") : ""}`;
+  }).join("");
+  const rest = S.repos.filter((r) => !grouped.has(r) && match(r));
+  if (S.groups.length && rest.length) html += `<div class="grp loose" data-g="-1"><span class="car"></span><span class="grow">Sem pasta</span><span class="dim">${rest.length}</span></div>`;
+  $("#repoList").innerHTML = html + rest.map(item).join("");
 }
+
+function moveRepo(r, gi) {
+  for (const g of S.groups) g.repos = g.repos.filter((x) => x !== r);
+  if (gi >= 0) { const g = S.groups[gi]; g.repos.push(r); g.repos.sort((a, b) => label(a).localeCompare(label(b))); g.open = true; }
+  saveRepos(); renderRepos();
+}
+async function newGroup(withRepo = null) {
+  const name = await ask("Nova pasta", "Nome da pasta", "", "Distrito, CPX-XP…");
+  if (!name) return;
+  S.groups.push({ name, open: true, repos: [] });
+  S.groups.sort((a, b) => a.name.localeCompare(b.name));
+  if (withRepo) moveRepo(withRepo, S.groups.findIndex((g) => g.name === name));
+  else { saveRepos(); renderRepos(); }
+}
+function removeRepo(r) {
+  S.repos = S.repos.filter((x) => x !== r);
+  for (const g of S.groups) g.repos = g.repos.filter((x) => x !== r);
+  delete S.alias[r];
+  if (S.repo === r) S.repo = S.repos[0] || null;
+  saveRepos(); openRepo(S.repo);
+}
+
+$("#newGroup").onclick = () => newGroup();
 $("#repoFilter").oninput = renderRepos;
-$("#repoList").onclick = (e) => { const r = e.target.closest(".repo"); if (r) openRepo(r.dataset.r); };
+$("#repoList").onclick = (e) => {
+  const g = e.target.closest(".grp");
+  if (g && +g.dataset.g >= 0) { const grp = S.groups[g.dataset.g]; grp.open = !grp.open; saveRepos(); return renderRepos(); }
+  const r = e.target.closest(".repo"); if (r) openRepo(r.dataset.r);
+};
 $("#repoList").oncontextmenu = (e) => {
+  const g = e.target.closest(".grp");
+  if (g && +g.dataset.g >= 0) {
+    const grp = S.groups[g.dataset.g];
+    return menu(e, [
+      { label: "Renomear pasta…", fn: async () => { const n = await ask("Renomear pasta", "Nome", grp.name); if (n) { grp.name = n; saveRepos(); renderRepos(); } } },
+      { label: "Excluir pasta (os repositórios continuam na lista)", danger: true, fn: () => { S.groups.splice(S.groups.indexOf(grp), 1); saveRepos(); renderRepos(); } },
+    ]);
+  }
   const r = e.target.closest(".repo")?.dataset.r;
   if (!r) return;
+  const cur = S.groups.findIndex((x) => x.repos.includes(r));
   menu(e, [
+    { label: "Apelido…", fn: async () => {
+      const v = await dialog({ title: "Apelido do repositório", text: "Só muda o nome mostrado aqui no app. Pasta, remote e git continuam iguais.\nDeixe vazio para voltar ao nome da pasta.", fields: [{ name: "a", label: "Apelido", value: S.alias[r] || "", ph: base(r) }], buttons: [{ id: "ok", label: "Salvar" }] });
+      if (!v) return;
+      if (v.a) S.alias[r] = v.a; else delete S.alias[r];
+      saveRepos(); renderRepos();
+      if (r === S.repo) $("#repoTitle").textContent = label(r);
+    } },
+    ...S.groups.map((x, gi) => gi !== cur && { label: `Mover para “${x.name}”`, fn: () => moveRepo(r, gi) }),
+    { label: "Mover para nova pasta…", fn: () => newGroup(r) },
+    cur >= 0 && { label: "Tirar da pasta", fn: () => moveRepo(r, -1) },
+    "-",
     { label: "Abrir no VS Code", fn: () => invoke("open_in", { app: "code", path: r }).catch(toast) },
     { label: "Abrir no Explorer", fn: () => T.opener.openPath(r) },
     { label: "Abrir terminal aqui", fn: () => invoke("open_in", { app: "terminal", path: r }).catch(toast) },
     "-",
-    { label: "Remover da lista", danger: true, fn: () => { S.repos = S.repos.filter((x) => x !== r); if (S.repo === r) S.repo = S.repos[0] || null; saveRepos(); openRepo(S.repo); } },
+    { label: "Remover da lista", danger: true, fn: () => removeRepo(r) },
   ]);
+};
+// arrastar repositório para uma pasta (ou para "Sem pasta")
+$("#repoList").ondragstart = (e) => { const r = e.target.closest(".repo"); if (r) e.dataTransfer.setData("text/blzr-repo", r.dataset.r); };
+$("#repoList").ondragover = (e) => {
+  const g = e.target.closest(".grp");
+  document.querySelectorAll(".grp.drop").forEach((x) => x !== g && x.classList.remove("drop"));
+  if (g) { e.preventDefault(); g.classList.add("drop"); }
+};
+$("#repoList").ondragleave = (e) => e.target.closest?.(".grp")?.classList.remove("drop");
+$("#repoList").ondrop = (e) => {
+  const g = e.target.closest(".grp"), r = e.dataTransfer.getData("text/blzr-repo");
+  g?.classList.remove("drop");
+  if (g && r) { e.preventDefault(); moveRepo(r, +g.dataset.g); }
 };
 
 async function addRepo(dir) {
@@ -199,7 +275,7 @@ $("#cloneRepo").onclick = async () => {
 async function openRepo(r) {
   S.repo = r; S.st = null; S.sel = null; S.diff = null; S.log = []; S.logDone = false; S.commit = null; S.pending = []; S.pendingKey = "";
   saveRepos();
-  $("#repoTitle").textContent = r ? base(r) : "";
+  $("#repoTitle").textContent = r ? label(r) : "";
   if (!r) { renderRepos(); renderEmpty(); return; }
   invoke("watch", { path: r }).catch((e) => toast("Watcher: " + e, true));
   S.remotes = (await git(["remote"]).catch(() => "")).split("\n").filter(Boolean);
@@ -208,8 +284,9 @@ async function openRepo(r) {
 
 function renderEmpty() {
   $("#view").innerHTML = `<div class="empty grow"><p>Nenhum repositório aberto.</p>
-    <button onclick="document.getElementById('addRepo').click()">Adicionar repositório</button>
-    <button onclick="document.getElementById('scanRepos').click()">Adicionar pasta (ex.: D:\\GitHub)</button></div>`;
+    <button data-click="addRepo">Adicionar repositório</button>
+    <button data-click="scanRepos">Importar todos de uma pasta (ex.: D:\\GitHub)</button></div>`;
+  $("#view").onclick = (e) => { const id = e.target.dataset.click; if (id) $("#" + id).click(); };
   $("#branchBtn").textContent = ""; $("#changeCount").textContent = ""; $("#banner").hidden = true;
 }
 
@@ -895,7 +972,7 @@ async function removeWorktree(w) {
   catch (e) {
     if (await confirmBox("Worktree com alterações", e.message + "\n\nForçar a remoção? Alterações não commitadas dela serão perdidas.", "Forçar")) run("Removendo worktree", () => git(["worktree", "remove", "--force", w.path]));
   }
-  if (norm(w.path) === S.repo) { S.repos = S.repos.filter((r) => r !== S.repo); openRepo(S.repos[0] || null); }
+  if (norm(w.path) === S.repo) removeRepo(S.repo);
 }
 
 // ---------- remoto ----------

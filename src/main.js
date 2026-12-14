@@ -1,6 +1,7 @@
 import { parseDiff, partialPatch } from "./patch.js";
 import { highlight, langOf } from "./highlight.js";
 import { makeFilter, groupKey, GROUPS, TYPES, fileIcon } from "./files.js";
+import { usesConvention, suggestCommit, logSearch, parseConflicts, resolveConflicts, parseBlame, changedSpan } from "./logic.js";
 const T = window.__TAURI__;
 const invoke = T.core.invoke;
 const $ = (s, el = document) => el.querySelector(s);
@@ -529,7 +530,11 @@ function viewChanges() {
     sum.oninput = () => (localStorage["msg:" + S.repo] = sum.value);
     $("#commitBox").onsubmit = (e) => { e.preventDefault(); commit(false); };
     $("#cPush").onclick = () => commit(true);
-    desc.onkeydown = sum.onkeydown = (e) => { if (e.key === "Enter" && e.ctrlKey) commit(false); };
+    desc.onkeydown = sum.onkeydown = (e) => {
+      if (e.key === "Enter" && e.ctrlKey) commit(false);
+      // Tab com o resumo vazio aceita a sugestão "tipo(resource): "
+      if (e.key === "Tab" && e.target === sum && !sum.value && sum.dataset.sug) { e.preventDefault(); sum.value = sum.dataset.sug; sum.oninput(); }
+    };
     $("#cAmend").onchange = async (e) => {
       if (e.target.checked && !sum.value) {
         const [s, ...d] = (await git(["log", "-1", "--format=%B"]).catch(() => "")).trim().split("\n");
@@ -573,6 +578,7 @@ function viewChanges() {
     };
   }
   drawFiles();
+  updateSuggestion();
   const lc = $("#lastCommit"), p = S.pending;
   lc.innerHTML = p.length ? `<div class="pend-strip"><div class="grow"><b>↑ ${p.length} não enviado(s)</b> · último: <span title="${esc(p[0].subject)}">${esc(p[0].subject)}</span> <span class="dim">${ago(p[0].at)}</span></div>
     <button class="sm" data-l="undo">Desfazer</button><button class="sm" data-l="see">Ver</button></div>` : "";
@@ -587,6 +593,20 @@ function viewChanges() {
     S.sel = same ? { path: same.path, area: same.area } : null;
   }
   showDiff();
+}
+
+// sugestão no padrão do repositório (só se ele já usa "tipo(escopo): "), a partir do que está em stage
+const convCache = {};
+async function updateSuggestion() {
+  const repo = S.repo;
+  if (!(repo in convCache)) convCache[repo] = usesConvention((await git(["log", "-n30", "--format=%s"]).catch(() => "")).split("\n").filter(Boolean));
+  const sum = $("#cSum");
+  if (!sum || repo !== S.repo || !S.st) return;
+  const staged = S.st.files.filter((x) => !x.conflict && !x.untracked && x.xy[0] !== ".").map((x) => ({ path: x.path, code: x.xy[0] }));
+  const files = staged.length ? staged : S.st.files.map((x) => ({ path: x.path, code: x.untracked ? "?" : x.xy[1] }));
+  const sug = convCache[repo] ? suggestCommit(files) : "";
+  sum.dataset.sug = sug;
+  sum.placeholder = sug ? `${sug}…   (Tab usa a sugestão)` : "Resumo do commit (obrigatório)";
 }
 
 function drawFiles() {

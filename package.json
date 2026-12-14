@@ -5,7 +5,7 @@
     "type":  "module",
     "scripts":  {
                     "tauri":  "tauri",
-                    "test":  "node --test test/patch.test.mjs test/files.test.mjs",
+                    "test":  "node --test test/patch.test.mjs test/files.test.mjs test/logic.test.mjs",
                     "dev":  "tauri dev",
                     "release":  "powershell -ExecutionPolicy Bypass -File scripts/release.ps1"
                 },

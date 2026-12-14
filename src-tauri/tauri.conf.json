@@ -1,0 +1,55 @@
+{
+    "version":  "0.1.0",
+    "plugins":  {
+                    "updater":  {
+                                    "endpoints":  [
+                                                      "https://github.com/Biluzera/blzr-git/releases/latest/download/latest.json"
+                                                  ],
+                                    "pubkey":  "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDVFNkMwMUU0MzE1OTZGRkQKUldUOWIxa3g1QUZzWGpwc0ZTQUNQalhKOUU0MjBReVNVTUVraiswRzR3aVFybzZTL1JwUUNFNDgK",
+                                    "windows":  {
+                                                    "installMode":  "passive"
+                                                }
+                                }
+                },
+    "productName":  "BLZR Git",
+    "build":  {
+                  "frontendDist":  "../src"
+              },
+    "app":  {
+                "security":  {
+                                 "csp":  "default-src \u0027self\u0027; style-src \u0027self\u0027 \u0027unsafe-inline\u0027; img-src \u0027self\u0027 data:"
+                             },
+                "withGlobalTauri":  true,
+                "windows":  [
+                                {
+                                    "title":  "BLZR Git",
+                                    "width":  1400,
+                                    "minHeight":  560,
+                                    "height":  880,
+                                    "minWidth":  900
+                                }
+                            ]
+            },
+    "$schema":  "https://schema.tauri.app/config/2",
+    "bundle":  {
+                   "publisher":  "BLZR",
+                   "targets":  [
+                                   "nsis"
+                               ],
+                   "active":  true,
+                   "createUpdaterArtifacts":  true,
+                   "windows":  {
+                                   "nsis":  {
+                                                "installMode":  "currentUser"
+                                            }
+                               },
+                   "icon":  [
+                                "icons/32x32.png",
+                                "icons/128x128.png",
+                                "icons/128x128@2x.png",
+                                "icons/icon.icns",
+                                "icons/icon.ico"
+                            ]
+               },
+    "identifier":  "gg.blzr.git"
+}

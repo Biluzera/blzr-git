@@ -289,15 +289,78 @@ $("#scanRepos").onclick = async () => {
   toast(`${n.length} repositório(s) adicionado(s)`);
   if (!S.repo && S.repos.length) openRepo(S.repos[0]);
 };
-$("#cloneRepo").onclick = async () => {
-  const r = await dialog({ title: "Clonar repositório", fields: [{ name: "url", label: "URL", ph: "https://github.com/dono/repo.git" }], buttons: [{ id: "ok", label: "Escolher pasta e clonar" }] });
-  if (!r?.url) return;
-  const parent = await T.dialog.open({ directory: true, title: "Clonar dentro de qual pasta?" });
-  if (!parent) return;
-  const name = r.url.replace(/\.git\/?$/, "").split(/[/:]/).pop();
-  await run("Clonando " + name, () => git(["clone", "--", r.url, name], { cwd: parent }));
-  addRepo(norm(parent) + "\\" + name);
-};
+// ---------- clonar (lista os repositórios da conta logada no gh) ----------
+const ghSlug = (url) => url.match(/github\.com[:/]([^\s/]+\/[^\s/]+?)(?:\.git)?\/?(?:\s|$)/)?.[1].toLowerCase();
+let ghFresh = false; // já buscou nesta sessão do app
+
+async function fetchGhRepos() {
+  const r = await invoke("gh", { args: ["api", "user/repos", "--paginate", "-X", "GET", "-f", "per_page=100", "-f", "affiliation=owner,collaborator,organization_member", "-f", "sort=pushed", "--jq", '.[] | [.full_name, .private, (.description // ""), .clone_url] | @tsv'] });
+  if (r.code) throw new Error(/auth login|not logged|authenticat/i.test(r.stderr) ? "O GitHub CLI não está logado. Rode no terminal: gh auth login" : r.stderr.trim() || "gh falhou");
+  const list = r.stdout.split("\n").filter(Boolean).map((l) => { const [name, priv, desc, url] = l.split("\t"); return { name, priv: priv === "true", desc, url }; });
+  localStorage.ghRepos = JSON.stringify(list);
+  ghFresh = true;
+  return list;
+}
+
+async function clonedSlugs() {
+  const outs = await Promise.all(S.repos.map((r) => git(["remote", "-v"], { cwd: r }).catch(() => "")));
+  return new Set(outs.join("\n").split("\n").map(ghSlug).filter(Boolean));
+}
+
+async function cloneDialog() {
+  const m = $("#modal");
+  let list = JSON.parse(localStorage.ghRepos || "null"), picked = null, error = "", loading = false;
+  // padrão: a pasta onde já estão os seus repositórios (ex.: D:\GitHub)
+  let parent = localStorage.cloneParent || (S.repos[0] ? norm(S.repos[0]).replace(/\\[^\\]+$/, "") : "");
+  const cloned = await clonedSlugs();
+  m.innerHTML = `<div class="dlg wide"><h3>Clonar repositório</h3>
+    <div class="row"><input id="clQ" placeholder="Filtrar seus repositórios do GitHub, ou colar uma URL" spellcheck="false" /><button id="clRef" title="Buscar de novo na sua conta do GitHub">Atualizar</button></div>
+    <div class="clist pick" id="clList"></div>
+    <div class="row"><span class="dim">Clonar em</span><span id="clDir" class="mono grow"></span><button id="clPick">Alterar pasta</button></div>
+    <div class="btns"><button id="clCancel">Cancelar</button><button id="clGo" class="primary" disabled>Clonar</button></div></div>`;
+  m.hidden = false;
+  const q = $("#clQ"), box = $("#clList");
+  const isUrl = (s) => /^(https?:\/\/|git@|ssh:\/\/)/.test(s);
+  const nameOf = (p) => p.url.replace(/\.git\/?$/, "").split(/[/:]/).pop();
+  const draw = () => {
+    const f = q.value.trim().toLowerCase();
+    if (isUrl(f)) picked = { name: q.value.trim(), url: q.value.trim() };
+    else if (picked && isUrl(picked.url) && !list?.some((r) => r.url === picked.url)) picked = null;
+    const avail = (list || []).filter((r) => !cloned.has(r.name.toLowerCase()) && (!f || r.name.toLowerCase().includes(f) || r.desc.toLowerCase().includes(f)));
+    box.innerHTML = error ? `<div class="note err">${esc(error)}</div>`
+      : !list ? `<div class="note">Carregando repositórios da sua conta…</div>`
+      : isUrl(f) ? `<div class="note">Clonar a URL digitada.</div>`
+      : avail.length ? avail.map((r) => `<div data-u="${esc(r.url)}" class="${picked?.url === r.url ? "on" : ""}"><span class="grow"><b>${esc(r.name)}</b>${r.desc ? ` <span class="dim">— ${esc(r.desc)}</span>` : ""}</span>${r.priv ? `<span class="ref">privado</span>` : ""}</div>`).join("")
+      : `<div class="note">${f ? "Nenhum repositório com esse nome." : "Você já tem todos os seus repositórios no app."}</div>`;
+    if (loading && list) box.insertAdjacentHTML("afterbegin", `<div class="note">Atualizando…</div>`);
+    $("#clDir").textContent = parent ? parent + (picked ? "\\" + nameOf(picked) : "") : "(escolha uma pasta)";
+    $("#clGo").disabled = !picked;
+  };
+  const load = async () => {
+    loading = true; error = ""; $("#clRef").classList.add("loading"); draw();
+    try { list = await fetchGhRepos(); } catch (e) { error = e.message; }
+    loading = false; $("#clRef")?.classList.remove("loading"); if (!m.hidden) draw();
+  };
+  const close = () => { m.hidden = true; m.innerHTML = ""; document.removeEventListener("keydown", onKey, true); };
+  const onKey = (e) => { if (e.key === "Escape") { e.stopPropagation(); close(); } };
+  document.addEventListener("keydown", onKey, true);
+  q.oninput = draw;
+  box.onclick = (e) => { const r = e.target.closest("[data-u]"); if (r) { picked = list.find((x) => x.url === r.dataset.u); draw(); } };
+  box.ondblclick = (e) => { if (e.target.closest("[data-u]")) $("#clGo").click(); };
+  $("#clRef").onclick = load;
+  $("#clCancel").onclick = close;
+  $("#clPick").onclick = async () => { const d = await T.dialog.open({ directory: true, title: "Clonar dentro de qual pasta?" }); if (d) { parent = norm(d); localStorage.cloneParent = parent; draw(); } };
+  $("#clGo").onclick = async () => {
+    if (!parent) { await $("#clPick").onclick(); if (!parent) return; }
+    const p = picked, name = nameOf(p);
+    close();
+    if (await run("Clonando " + name, () => git(["clone", "--", p.url, name], { cwd: parent }))) addRepo(parent + "\\" + name);
+  };
+  q.focus();
+  draw();
+  if (!list || !ghFresh) load();
+}
+$("#cloneRepo").onclick = cloneDialog;
 
 async function openRepo(r) {
   S.repo = r; S.st = null; S.sel = null; S.diff = null; S.log = []; S.logDone = false; S.commit = null; S.pending = []; S.pendingKey = "";

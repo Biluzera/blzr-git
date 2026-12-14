@@ -61,6 +61,27 @@ async fn git(cwd: String, args: Vec<String>, stdin: Option<String>) -> Result<Gi
         .map_err(|e| e.to_string())?
 }
 
+/// GitHub CLI com o login que já existe no PC (lista de repositórios para clonar).
+#[tauri::command]
+async fn gh(args: Vec<String>) -> Result<GitOut, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let out = cmd("gh")
+            .args(&args)
+            .env("GH_PROMPT_DISABLED", "1")
+            .env("NO_COLOR", "1")
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|_| "GitHub CLI (gh) não encontrado. Instale com: winget install GitHub.cli".to_string())?;
+        Ok(GitOut {
+            code: out.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 /// Merge/rebase/cherry-pick/revert em andamento (lê o git-dir, que muda em worktrees).
 #[tauri::command]
 async fn repo_state(cwd: String) -> Result<String, String> {
@@ -226,6 +247,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             git,
+            gh,
             repo_state,
             watch,
             open_in,

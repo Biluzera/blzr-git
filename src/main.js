@@ -19,16 +19,25 @@ const S = {
   diff: null, // diff atual parseado
   lineSel: new Set(),
   log: [], logDone: false, logAll: false, logQuery: "", lanes: [], commit: null,
+  logStale: false, // HEAD/refs mudaram desde que o histórico foi carregado
+  pending: [], pendingKey: "", // commits locais ainda não enviados (mais novo primeiro)
   remotes: [],
 };
 const saveRepos = () => { localStorage.repos = JSON.stringify(S.repos); localStorage.repo = S.repo || ""; };
 
 // ---------- git ----------
-async function git(args, { stdin = null, ok = [0], cwd = S.repo } = {}) {
+async function git(args, { stdin = null, ok = [0], cwd = S.repo, full = false } = {}) {
   const r = await invoke("git", { cwd, args, stdin });
   if (!ok.includes(r.code)) throw new Error((r.stderr || r.stdout).trim() || `git ${args[0]} falhou (${r.code})`);
-  return r.stdout;
+  return full ? r : r.stdout;
 }
+
+async function commitsIn(...range) {
+  const out = await git(["log", "-n200", "--format=%H%x1f%s%x1f%an%x1f%at", ...range]).catch(() => "");
+  return out.split("\n").filter(Boolean).map((l) => { const [sha, subject, author, at] = l.split("\x1f"); return { sha, subject, author, at: +at }; });
+}
+// sem upstream (branch não publicada) conta como pendente tudo que nenhum remote tem
+const loadPending = () => (!S.st.oid || S.st.oid === "(initial)" ? [] : commitsIn(...(S.st.upstream ? ["@{u}..HEAD"] : ["HEAD", "--not", "--remotes"])));
 
 let busy = 0;
 async function run(label, fn) {
@@ -44,7 +53,8 @@ async function run(label, fn) {
     return false;
   } finally {
     busy--;
-    refresh(true);
+    S.logStale = true;
+    await refresh(true);
   }
 }
 
@@ -186,7 +196,7 @@ $("#cloneRepo").onclick = async () => {
 };
 
 async function openRepo(r) {
-  S.repo = r; S.st = null; S.sel = null; S.diff = null; S.log = []; S.logDone = false; S.commit = null;
+  S.repo = r; S.st = null; S.sel = null; S.diff = null; S.log = []; S.logDone = false; S.commit = null; S.pending = []; S.pendingKey = "";
   saveRepos();
   $("#repoTitle").textContent = r ? base(r) : "";
   if (!r) { renderRepos(); renderEmpty(); return; }
@@ -246,8 +256,10 @@ async function refresh(full = false) {
         localStorage["warned:" + S.repo] = 1;
         toast(`Status levou ${Math.round(ms)} ms. Use ⋯ › Otimizar repositório.`);
       }
+      if (prevOid !== S.st.oid) S.logStale = true;
+      const key = S.st.oid + S.st.upstream + S.st.ahead;
+      if (key !== S.pendingKey) { S.pendingKey = key; S.pending = await loadPending(); }
       renderTop();
-      if (S.tab === "history" && prevOid && prevOid !== S.st.oid) { S.log = []; S.logDone = false; }
       if (full || S.tab === "changes" || S.tab === "history") renderTab();
     } catch (e) {
       $("#view").innerHTML = `<div class="empty grow">${esc(e.message || e)}</div>`;
@@ -261,8 +273,9 @@ async function refresh(full = false) {
 function renderTop() {
   const st = S.st;
   $("#branchBtn").textContent = "⎇ " + (st.head === "(detached)" ? st.oid.slice(0, 8) + " (detached)" : st.head);
-  $("#pullBtn").textContent = "Pull" + (st.behind ? ` ↓${st.behind}` : "");
-  $("#pushBtn").textContent = st.upstream ? "Push" + (st.ahead ? ` ↑${st.ahead}` : "") : "Publicar branch";
+  if (!$("#pullBtn").classList.contains("loading")) $("#pullBtn").textContent = "Pull" + (st.behind ? ` ↓${st.behind}` : "");
+  if (!$("#pushBtn").classList.contains("loading")) $("#pushBtn").textContent = st.upstream ? "Push" + (st.ahead ? ` ↑${st.ahead}` : "") : "Publicar branch";
+  $("#pushBtn").title = S.pending.length ? "Não enviados:\n" + S.pending.slice(0, 15).map((c) => "• " + c.subject).join("\n") : "Nada para enviar";
   $("#changeCount").textContent = st.files.length || "";
   renderRepos();
   const b = $("#banner");
@@ -314,6 +327,7 @@ function viewChanges() {
           <label class="row dim"><input type="checkbox" id="cAmend" /> Amend (alterar o último commit)</label>
           <div class="row"><button type="submit" class="primary" id="cBtn">Commit</button><button type="button" id="cPush">Commit &amp; Push</button></div>
         </form>
+        <div id="lastCommit"></div>
       </div>
       <div class="col grow"><div class="bar" id="diffBar"></div><div class="diff" id="diffPane"></div></div>`;
     const sum = $("#cSum"), desc = $("#cDesc");
@@ -339,6 +353,14 @@ function viewChanges() {
     list.oncontextmenu = (e) => { const it = list._items[e.target.closest(".vrow")?.dataset.i]; if (it && !it.h) fileMenu(e, it); };
   }
   drawFiles();
+  const lc = $("#lastCommit"), p = S.pending;
+  lc.innerHTML = p.length ? `<div class="pend-strip"><div class="grow"><b>↑ ${p.length} não enviado(s)</b> · último: <span title="${esc(p[0].subject)}">${esc(p[0].subject)}</span> <span class="dim">${ago(p[0].at)}</span></div>
+    <button class="sm" data-l="undo">Desfazer</button><button class="sm" data-l="see">Ver</button></div>` : "";
+  lc.onclick = (e) => {
+    const l = e.target.dataset.l;
+    if (l === "undo") undoCommit(p[0]);
+    if (l === "see") { S.tab = "history"; renderTab(); }
+  };
   const items = $("#fileList")._items;
   if (S.sel && !items.some((x) => !x.h && x.path === S.sel.path && x.area === S.sel.area)) {
     const same = items.find((x) => !x.h && x.path === S.sel.path); // arquivo mudou de área (ex.: stage parcial)
@@ -576,10 +598,12 @@ function refChips(refs) {
 
 async function viewHistory() {
   const v = $("#view");
+  if (S.logStale) { S.log = []; S.logDone = false; S.logStale = false; }
   if (!$("#logList", v)) {
     v.innerHTML = `<div class="col grow" style="max-width:60%">
         <div class="bar"><input id="logQ" placeholder="Buscar na mensagem (Enter)" spellcheck="false" />
           <label class="dim"><input type="checkbox" id="logAll" /> Todas as branches</label></div>
+        <div id="pendBar"></div>
         <div id="logList" class="vlist"></div></div>
       <div class="col grow" id="commitPane" style="border-left:1px solid var(--line)"><div class="note">Selecione um commit.</div></div>`;
     $("#logQ").value = S.logQuery; $("#logAll").checked = S.logAll;
@@ -596,9 +620,18 @@ async function viewHistory() {
 function drawLog() {
   const list = $("#logList");
   if (!list) return;
+  const pend = new Set(S.pending.map((p) => p.sha));
+  const pb = $("#pendBar");
+  pb.innerHTML = S.pending.length ? `<div class="pend-bar"><b>↑ ${S.pending.length} commit(s) não enviado(s)</b><span class="dim">para ${esc(S.st.upstream || "o remoto (branch não publicada)")}</span><span class="spacer"></span>
+    <button class="sm" data-p="undo">Desfazer último commit</button><button class="sm primary" data-p="push">Push</button></div>` : "";
+  pb.onclick = (e) => {
+    const p = e.target.dataset.p;
+    if (p === "push") doPush();
+    if (p === "undo") undoCommit(S.pending[0]);
+  };
   if (!S.log.length) { list.innerHTML = `<div class="empty">Sem commits.</div>`; return; }
-  const row = (c) => `${graphSvg(c, 28)}${refChips(c.refs)}<span class="cmsg">${esc(c.subject)}</span><span class="when">${esc(c.author)} · ${ago(c.at)}</span>`;
-  row.cls = (c) => (S.commit?.sha === c.sha ? "on" : "");
+  const row = (c) => `${graphSvg(c, 28)}${pend.has(c.sha) ? `<span class="ref pend" title="Ainda não enviado ao remoto">↑ não enviado</span>` : ""}${refChips(c.refs)}<span class="cmsg">${esc(c.subject)}</span><span class="when">${esc(c.author)} · ${ago(c.at)}</span>`;
+  row.cls = (c) => (S.commit?.sha === c.sha ? "on" : pend.has(c.sha) ? "pending" : "");
   vlist(list, S.log, 28, row, () => { if (!S.logDone && !logLoading) loadLog().then(drawLog); });
 }
 
@@ -634,7 +667,10 @@ async function showCommit(c) {
 
 function commitMenu(e, c) {
   const short = c.sha.slice(0, 8);
+  const pending = S.pending.some((p) => p.sha === c.sha);
   menu(e, [
+    pending && { label: "Desfazer commit (alterações voltam para o stage)", fn: () => undoCommit(c) },
+    pending && "-",
     { label: "Copiar SHA", fn: () => navigator.clipboard.writeText(c.sha) },
     { label: "Criar branch aqui…", fn: async () => { const n = await ask("Nova branch em " + short, "Nome"); if (n) run("Criando branch", () => git(["switch", "-c", n, c.sha])); } },
     { label: "Criar tag aqui…", fn: () => createTag(c.sha) },
@@ -650,6 +686,17 @@ function commitMenu(e, c) {
     { label: "Abrir no GitHub", fn: async () => { const u = await webUrl(); if (u) T.opener.openUrl(`${u}/commit/${c.sha}`); } },
   ]);
 }
+// desfaz um commit não enviado; os mais novos que ele (também não enviados) vão junto
+async function undoCommit(c) {
+  const n = S.pending.findIndex((p) => p.sha === c.sha) + 1;
+  if (!n) return;
+  const text = n === 1
+    ? `"${c.subject}" é desfeito. As alterações dele voltam para o stage, nada se perde.`
+    : `Para desfazer "${c.subject}", os ${n} commits não enviados a partir dele são desfeitos juntos. As alterações de todos voltam para o stage, nada se perde.`;
+  if (!(await confirmBox("Desfazer commit?", text, "Desfazer", false))) return;
+  run("Desfazendo commit", () => git(["reset", "--soft", c.sha + "~1"]));
+}
+
 async function reset(mode, c) {
   if (mode !== "soft" && !(await confirmBox(`Reset ${mode}?`, `A branch ${S.st.head} vai apontar para ${c.sha.slice(0, 8)} "${c.subject}".${mode === "hard" ? "\nAlterações não commitadas serão PERDIDAS." : ""}`, "Reset"))) return;
   run("Reset " + mode, () => git(["reset", "--" + mode, c.sha]));

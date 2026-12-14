@@ -88,6 +88,13 @@ main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 #commitBox .row { display: flex; gap: 6px; align-items: center; }
 #commitBox .row button { flex: 1; }
 
+/* commits não enviados */
+.pend-strip { display: flex; align-items: center; gap: 6px; padding: 8px 10px; border-top: 1px solid var(--line); background: #1a2233; font-size: 12px; }
+.pend-strip .grow { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pend-bar { display: flex; align-items: center; gap: 8px; padding: 6px 10px; background: #1a2233; border-bottom: 1px solid var(--line); font-size: 12px; }
+.ref.pend { background: #4a3410; color: #f2cc60; }
+.vrow.pending .cmsg { color: #f2cc60; }
+
 /* diff */
 .diff { flex: 1; overflow-y: auto; overflow-x: hidden; font: 12px/1.55 var(--mono); user-select: text; }
 .hunk { border-bottom: 1px solid var(--line); }

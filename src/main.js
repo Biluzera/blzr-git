@@ -448,13 +448,12 @@ async function repoStatus(r) {
   S.rs[r] = { n: st.files.length, ahead: st.ahead, behind: st.behind };
   if (SET.notify && prev && st.behind > prev.behind) toast(`${label(r)}: ↓${st.behind} commit(s) novo(s) em ${st.upstream}`);
 }
-let scanAt = 0;
+let scanAt = Date.now(); // o foco da janela ao abrir não antecipa a varredura da lateral
 async function scanRepos(force = false) {
   if (!force && Date.now() - scanAt < 60000) return; // foco da janela: no máximo 1x por minuto
   scanAt = Date.now();
-  const list = S.repos.filter((r) => r !== S.repo);
-  for (let i = 0; i < list.length; i += 4) await Promise.all(list.slice(i, i + 4).map(repoStatus));
-  renderRepos();
+  // um por vez: logo depois de ligar o PC o disco está frio e vários git status juntos travam tudo
+  for (const r of S.repos.filter((x) => x !== S.repo)) { await repoStatus(r); renderRepos(); }
 }
 // fetch silencioso: o repositório aberto e, se ligado, todos os outros (um por vez)
 let fetching = false;
@@ -1938,6 +1937,6 @@ setInterval(checkUpdate, 6 * 3600 * 1000);
   renderRepos();
   if (S.repo && !S.repos.includes(S.repo)) S.repo = S.repos[0] || null;
   await openRepo(S.repo);
-  scanRepos(true);
+  setTimeout(() => scanRepos(true), 8000); // a lateral espera o repositório aberto e a janela ficarem prontos
   setTimeout(checkUpdate, 3000);
 })();

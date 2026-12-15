@@ -1,6 +1,6 @@
 [package]
 name = "blzr-git"
-version = "0.3.1"
+version = "0.3.2"
 description = "BLZR Git"
 authors = ["BLZR"]
 edition = "2024"
